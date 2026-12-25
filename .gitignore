@@ -4,3 +4,4 @@
 *.swp
 *.bak
 /from rz
+__pycache__/
