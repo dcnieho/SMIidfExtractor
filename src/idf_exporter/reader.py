@@ -622,6 +622,9 @@ def sync_to_video(recording: dict[str, Any], scene: dict[str, Any],
         videoTime   time in the video (s). At this time, the video shows the frame that
                     was taken closest in time to the sample. Can be before the start
                     or after the end of the video
+        framePos    position in the video, in frames. Whole numbers are the moment that
+                    a frame was taken. Use framePos / frameRate instead of videoTime if
+                    you link samples to the frame with the closest time
         frame       that frame, counting from 0. -1 if not in the video
         frameTime   when that frame starts in the video (s), NaN if not in the video
         smiFrame    frame that SMI's software linked the sample to. Is less precise, as
@@ -637,8 +640,9 @@ def sync_to_video(recording: dict[str, Any], scene: dict[str, Any],
         lostBefore      frames that come directly after one or more lost frames
         firstKeyFrame   video players cannot show frames before this one
 
-    Frames are those in the file. Some software, such as OpenCV, does not return the
-    frames up to the first key frame. Then don't count frames but use their time.
+    Frames are those in the file. If the first frame is not a key frame, some software,
+    such as OpenCV, does not return the frames up to and including the first key frame.
+    Then don't count frames but use their time.
     """
     if "sceneFrame" not in recording["samples"]:
         raise ValueError("Recording has no scene frame numbers, is it from the Eye Tracking Glasses?")
@@ -686,6 +690,7 @@ def sync_to_video(recording: dict[str, Any], scene: dict[str, Any],
     in_video = (frame >= 0) & (frame < n_frame)
     return {
         "videoTime": (pos + .5) / fps,
+        "framePos": pos,
         "frame": np.where(in_video, frame, -1),
         "frameTime": np.where(in_video, frame / fps, np.nan),
         "smiFrame": smi_frame,

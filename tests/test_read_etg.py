@@ -174,6 +174,7 @@ class TestSync(unittest.TestCase):
         ok = out["frame"] >= 0
         # frame shown at videoTime is the reported one, and the closest one in time
         self.assertTrue(np.array_equal(np.floor(out["videoTime"][ok] * 24).astype(int), out["frame"][ok]))
+        self.assertTrue(np.array_equal(np.floor(out["framePos"][ok] + .5).astype(int), out["frame"][ok]))
         dist = np.abs(out["frameClock"][out["frame"][ok]] - sample[ok] - LATENCY)
         self.assertLessEqual(dist.max(), out["framePeriod"] / 2 + .01)
         # samples are evenly spaced in time, so should also be in the video

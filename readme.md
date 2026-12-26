@@ -369,6 +369,11 @@ three 30 Hz recordings, where it is one higher than it should be.
    result agrees with SMI.
 3. Interpolate to get the position in the video.
 
+There are two ways to express the result as a time. At `videoTime`, the video shows the frame that was taken
+closest in time to the sample. In terms of when frames were taken, that is half a frame too late: frame *i* is
+shown from *i*/24 to (*i*+1)/24 s, but was taken at one moment. So **if you link samples to the frame with
+the closest timestamp yourself, use `framePos / frameRate` instead of `videoTime`**.
+
 Compared to `GrabSceneIndex`, 16% of samples move to the frame before or after. There are now 2 or 3
 samples for nearly all frames at 60 Hz, instead of 1 to 6.
 
@@ -406,8 +411,9 @@ flash of light. Then pass it as `latency`, in ms.
 #### Beware when reading the video
 
 This is about `*-recording.avi`. Most recordings do not start with a key frame. FFmpeg, and software
-that uses it such as OpenCV, skips the frames up to and including the first key frame (2 to 15 frames).
-The times of the frames that you do get are correct, but counting them gives a number that is too low.
+that uses it such as OpenCV, then skips the frames up to and including the first key frame (2 to 15 frames).
+Nothing is skipped if the recording does start with a key frame (`sync["firstKeyFrame"]` is 0). The times
+of the frames that you do get are correct, but counting them gives a number that is too low.
 
 **The frame numbers of OpenCV are such a count, so they are wrong**: the first frame it returns is
 number 0, whichever frame of the recording it is. Use the time of the frame instead, which is correct:
@@ -419,10 +425,15 @@ frame = round(video.get(cv2.CAP_PROP_POS_MSEC) / 1000 * 24)     # same numbering
 
 Seeking in OpenCV has the same problem, both by frame number and by time: you end up as many frames too
 late as were skipped at the start. To get a given frame, seek to frame number
-`frame - (sync["firstKeyFrame"] + 1)`. This does not work for about the first two seconds of the video,
-where you get one of its first frames instead. Read from the start to get those. In either case, use the
-time as above to check which frame you got. (Tested with OpenCV 5.1. For one recording, five versions
-from 4.5.4 to 4.10 were also checked, and gave the same counts and times.)
+`frame - (sync["firstKeyFrame"] + 1)` (or just `frame` if `firstKeyFrame` is 0). This does not work for
+about the first two seconds of the video, where you get one of its first frames instead. Read from the
+start to get those. In either case, use the time as above to check which frame you got. (Tested with OpenCV 5.1. For
+one recording, five versions from 4.5.4 to 4.10 were also checked, and gave the same counts and times.)
+
+All this can be avoided by copying the video to a new file without the packets before the first key frame
+(for instance with PyAV; no transcoding is needed). OpenCV then returns all frames in that file, starting with
+the key frame itself, and seeks to the right one. Its frame 0 is frame `firstKeyFrame` of the recording. This
+is what [glassesTools](https://github.com/dcnieho/glassesTools) does when importing a recording.
 
 ### How BeGaze exports the scene video
 
