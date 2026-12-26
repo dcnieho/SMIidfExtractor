@@ -1,15 +1,28 @@
-Reader for SMI's iView X data files (`.idf`, versions 7, 8 and 9), for MATLAB
-and Python. Files from SMI's Eye Tracking Glasses are not supported, these have
-a different format.
+# Reading SMI's .idf files
 
-MATLAB ([readIDF.m](readIDF.m), tested with R2024b):
+Code to read eye tracking data files (`.idf`) from SMI, and a description of what is in them.
+There are two entirely different kinds of `.idf` file:
+
+| Made by | Contents | MATLAB: [readIDF.m](readIDF.m) | Python: [read_idf.py](read_idf.py) |
+|---|---|---|---|
+| iView X, versions 7, 8 and 9 | binary, [described here](#iview-x-files) | yes | yes |
+| Eye Tracking Glasses (ETG) | encrypted text, [described here](#eye-tracking-glasses-files) | no, gives an error | yes, also the `.rmf` files that go with the videos |
+
+## Usage
+
+### MATLAB
+
+Tested with R2024b.
 
 ```matlab
 recording = readIDF('file.idf');
 plot(recording.samples.timestamp, recording.samples.L.gaze)
 ```
 
-Python ([read_idf.py](read_idf.py), 3.10 or newer, needs numpy):
+### Python
+
+Needs Python 3.10 or newer and numpy, and for files from the glasses also `cryptography`
+(version 43 or newer).
 
 ```python
 from read_idf import read_idf
@@ -17,21 +30,435 @@ recording = read_idf("file.idf")
 recording["samples"]["L"]["gaze"]
 ```
 
-Both return the same data under the same names, see the help text at the top of
-each file. Data are returned as stored in the file. In particular, pupil
-diameters are not scaled, use `diameterFactor` and `units` for that.
+Both versions return the same data under the same names, see the help text at the top of
+each file. Data are returned as stored in the file. In particular, pupil diameters are not
+scaled, use `diameterFactor` and `units` for that.
 
-The file format is described in [idf_format.md](idf_format.md).
+### Glasses: gaze in time of the scene video
 
-The tests in [tests](tests) compare the output to that of SMI's own reader:
+This gives the time of each gaze sample in the scene video as recorded
+(`*-recording.avi`), so there is no need to export the video from BeGaze:
+
+```python
+from read_idf import read_idf, read_rmf, sync_to_video
+recording = read_idf("1-1-recording.idf")
+sync = sync_to_video(recording, read_rmf("1-1-recording.avi.rmf"))
+sync["videoTime"]   # s, for each sample
+sync["frame"]       # frame shown at that time, from 0
+```
+
+Or from the command line, to write tab-separated files with synced gaze data, or the contents
+of the encrypted files as text:
+
+```
+python read_idf.py sync -o outdir *-recording.idf
+python read_idf.py text -o outdir *.rmf *.idf
+```
+
+See [below](#from-gaze-sample-to-video-time) for how this works and how accurate it is.
+
+## iView X files
+
+This describes IDF versions 7, 8 and 9, as written by SMI's iView X.
+
+It was worked out by running the reader library of SMI's own IDF Converter
+(3.0.20) on a file made from a real recording's header and on synthetic files,
+logging each read it does and checking in which output each value ends up. So
+field order, sizes and names below are those that SMI's reader uses. Points
+that could not be established that way are listed at the end.
+
+### Basics
+
+- Everything is little-endian and packed, there is no padding or alignment.
+- `double` is a 64-bit float.
+- `string` is a length byte followed by that many bytes of text, one byte per
+  character (SMI's reader maps bytes directly to characters, i.e. Latin-1),
+  without terminator. If the length byte is 255, it is followed by a `uint16`
+  with the actual length, and then the text.
+- `time` is 8 bytes: two `uint32`s, the *most* significant one first. The time
+  is `first * 2^32 + second`, in microseconds.
+
+A file consists of a header, directly followed by records.
+
+### Header
+
+| Field | Type | Versions | Notes |
+|---|---|---|---|
+| Version | int32 | all | |
+| Recording time | int32 | all | Seconds since 1970-01-01. Gives the time SMI shows without applying a time zone |
+| Calibration area width, height | 2 × int32 | all | Pixels, normally the screen resolution |
+| Calibration method | string | all | A letter and the number of calibration points, e.g. `C13` |
+| Calibration points | string | 7, 8 | |
+| Calibration point info | 10 × double per point | 9 | See below. The number of points comes from the calibration method |
+| Left eye coefficients | int32 n, 2n × double | 9 | n pairs |
+| Right eye coefficients | int32 n, 2n × double | 9 | n pairs |
+| Calibration quality | double | all | |
+| Mirrored horizontally, vertically | 2 × int32 | all | 0 or 1 |
+| Sample interval | int32 | all | Microseconds |
+| Head distance | int32 | all | mm |
+| Stimulus width, height | 2 × int32 | all | mm |
+| Stimulus path | string | all | Often empty |
+| System ID | string | 9 | Computer name |
+| Operating system | string | 9 | e.g. `6.1` |
+| iView X version | string | 9 | |
+| Heuristic filter enabled | int32 | 9 | 0 or 1 |
+| Heuristic filter stage | int32 | 9 | |
+| Bilateral filter enabled | int32 | 9 | 0 or 1 |
+| Gaze cursor filter enabled | int32 | 9 | 0 or 1 |
+| Gaze cursor filter saccade length | int32 | 9 | Pixels |
+| Gaze cursor filter depth | int32 | 9 | ms |
+| Trial separator type | int32 | 9 | 0: unknown, 1: trial, 2: message |
+| Trial count | int32 | 9 | |
+| Needs plane file | int32 | 9 | 0 or 1 |
+| Footer position | int32 | 9 | Meant to be the position of the `E` record. SMI's reader copes with wrong values |
+| Columns | string | all | Space-separated names, see below |
+| Units | 8 × int32 | all | For eye x, eye y, diameter x, diameter y, gaze x, gaze y, head position, head orientation. 0: pixel, 1: mm, 2: pixel², 3: mm², 4: degree |
+| Diameter factor | double | all | Scale factor for pupil diameter. SMI's reader library returns the diameters *without* applying it |
+
+The 10 doubles per calibration point are x and y of: position, raw data left
+eye, raw data right eye, deviation left eye, deviation right eye.
+
+The diameter factor usually is 1, so that the header ends in `F0 3F`. That is
+not a marker.
+
+### Records
+
+Each record starts with one byte with its type: `S`, `M` or `E`. Records follow
+each other directly. As the size of each is known, there is never a need to
+search for the next one; that would also go wrong, since these bytes occur in
+the data too. SMI's reader stops at the first record with an unknown type.
+
+#### `S`: sample
+
+| Field | Type | Present if |
+|---|---|---|
+| Type | `S` | always |
+| Timestamp | time | always |
+| Set number (trial) | uint32 | always |
+| Quality | uint32 | always |
+| Latency | uint32 | always |
+| Validity left, right | 2 × uint8 | version 9 |
+| Pupil confidence | uint8 | version 9 |
+| *For left, then right eye:* | | *eye is recorded* |
+| – raw pupil x, y | 2 × double | |
+| – pupil diameter x, y | 2 × double | |
+| – corneal reflection x, y | 2 × double per reflection | |
+| *For left, then right eye:* | | *eye is recorded* |
+| – gaze x, y (POR) | 2 × double | |
+| – plane | int32 | -1: gaze is not on any plane |
+| – mapped pupil diameter | double | version 9 |
+| Head position x, y, z | 3 × double | head columns |
+| Head orientation a, b, c | 3 × double | head columns |
+| *For left, then right eye:* | | *eye is recorded, and head or eyeball columns* |
+| – eye position x, y, z | 3 × double | |
+| – gaze vector x, y, z | 3 × double | |
+| Auxiliary data | string (version 9: two strings) | aux column |
+| Trigger | uint32 | trigger column |
+
+What is in a sample depends on which columns are in the header:
+
+| Columns | Meaning |
+|---|---|
+| Any starting with `L` | Left eye is recorded |
+| Any starting with `R` | Right eye is recorded |
+| `LCr0X`, `RCr1Y`, ... | Number of corneal reflections: highest number + 1. The same number is stored for both eyes |
+| Any starting with `H` | Head position and orientation, *and* eye position and gaze vector |
+| `LEyeball`, `REyeball` | Eye position and gaze vector, for all recorded eyes |
+| `Aux` | Auxiliary data |
+| `Trig` | Trigger |
+
+Beware:
+
+- The order of the columns says nothing about the order of the data. For
+  instance, `Trig` is listed before `Aux`, but stored after it.
+- Pupil position, pupil diameter and gaze are there for each recorded eye, also
+  when they have no column.
+- Plane and mapped pupil diameter never have a column.
+
+Without auxiliary data, all samples in a file have the same size.
+
+#### `M`: message
+
+| Field | Type | Versions |
+|---|---|---|
+| Type | `M` | all |
+| Timestamp | time | all |
+| Text | string | all |
+| Set number (trial) | uint32 | 8, 9 |
+
+For version 7, SMI's reader uses the set number of the sample before the
+message, or of the first sample if there is none before it.
+
+#### `E`: end
+
+| Field | Type |
+|---|---|
+| Type | `E` |
+| Subject | string |
+| Description | string |
+
+This is the last record. It can be missing, in which case subject and
+description are unknown.
+
+### Not known
+
+- The meaning of the quality, latency, validity and pupil confidence values.
+- How the calibration coefficients are used.
+- Which of the values above occur in practice. Most of this was tested with
+  synthetic files.
+- Versions 4 to 6. SMI's reader accepts their headers (like version 7, but with
+  subject and description strings directly after the version number; version 4
+  ends after the stimulus path), but returned no samples from synthetic files.
+
+## Eye Tracking Glasses files
+
+This is based on eight recordings: five at 60 Hz (recording software, "server", version 2.7.1;
+exported with BeGaze 3.7) and three at 30 Hz (server 2.6.0, BeGaze 3.6). All have a 24 fps scene
+video. Where stated, 29 further 60 Hz recordings made with server 2.7.1 were used.
+
+In short:
+
+- `.idf` and `.rmf` files are tab-separated text, once decrypted.
+- For each gaze sample, the `.idf` has the number of a scene frame. The `.rmf` of the scene
+  video has the number and time of arrival of each frame.
+- SMI chose that frame by adding a fixed 2 or 3 frames to the last one that had arrived. This is
+  an assumption about the delay of the scene camera, not a measurement.
+- Frames arrive with tens of ms of jitter. `sync_to_video` removes it.
+- The video that BeGaze exports is not a frame-by-frame copy. Use `*-recording.avi`.
+
+### Encryption
+
+Both `.idf` and `.rmf` files are a 16-byte header (`01`, then zeros), followed by
+Base64(Blowfish-CBC(gzip(text))).
+
+The key and initialization vector are the same for all files, as they are fixed defaults in SMI's
+own software. They can be read from the iView NG SDK: disassemble `libiViewNG-LibCore.dll` and
+look at the constructor of `iviewng::CryptoParameter`. It stores the 16-byte key and then a 16-byte
+initialization vector one byte at a time. Blowfish uses only the first 8 bytes of the latter. Both are
+at the top of [read_idf.py](read_idf.py).
+
+### `.rmf` files
+
+There is one for each video and audio file. Header lines start with `##`. The column names are in
+the header, on the line `Column Format`.
+
+| File | One row per | Columns |
+|---|---|---|
+| `*-recording.avi.rmf` | scene video frame | `GrabFrameIndex`, `GrabTimestampNanosec`, `IsKeyFrame` (`y` or `n`) |
+| `*-eye-left.avi.rmf`, `*-eye-right.avi.rmf` | eye video frame, about one per second | `GrabFrameIndex` (is `EyeFrame` in the `.idf`), `GrabTimestampNanosec`, `AssociatedSceneGrabFrameIndex` |
+| `*-recording.wav.rmf` | chunk of audio | `WaveChunkByteSize`, `GrabTimestampNanosec`, `DaVinciAudioFrameIndex`, `AssociatedSceneGrabFrameIndex` |
+
+- Row *i* of `*-recording.avi.rmf` (from 0) is frame *i* of `*-recording.avi`.
+- Timestamps are on the same clock as `Time` in the `.idf`, but in ns instead of µs.
+- `FrameCount` at the end of the file is one less than the number of rows.
+
+### `.idf` files
+
+Header lines start with `##`, then there is a line with column names, then one row per sample. All
+rows seen are samples (`SMP`). Missing values are `NAN`.
+
+Below, `*` is `L` or `R`. "Same" means that the values in BeGaze's text export were compared to those
+in the `.idf` for all samples, and are equal after rounding.
+
+#### Columns that are also in BeGaze's text export
+
+| Export | `.idf` | In `read_idf` | Meaning |
+|---|---|---|---|
+| `Time` | `Time` | `timestamp` | µs. Same |
+| `Trial` | `Trial` | `setNum` | Same |
+| `B POR X/Y [px]` | `B POR X/Y [px]` | `B.gaze` | Gaze of both eyes together, in scene video pixels. Same. This is not the mean of left and right gaze: it can be over 100 px from that |
+| `* POR X/Y [px]` | `* POR X/Y [px]` | `L.gaze`, `R.gaze` | Gaze per eye. **BeGaze 3.7 exports `B POR` here for both eyes**, the values per eye are only in the `.idf`. BeGaze 3.6: same |
+| `* Pupil Diameter [mm]` | `* PupRad` | `L.pupRadius` | The export is 2 × `PupRad`, so this is the radius in mm |
+| `R Dia X/Y [px]` | `R Dia X/Y [px]` | `R.pupDiam` | Width and height of the pupil in the eye image. Same |
+| `L Dia X/Y [px]` | `L Dia X/Y [px]` | `L.pupDiam` | **BeGaze exports the mean of the left and right eye here**. Left eye only is in the `.idf` |
+| `* EPOS X/Y/Z` | `* GBP X/Y/Z` | `L.eyePos` | Start of the gaze vector: the center of the eyeball, in mm. Same |
+| `* GVEC X/Y/Z` | `* GD X/Y/Z` | `L.gazeVec` | Gaze direction, length 1. Same, with 4 instead of 5 decimals |
+| `Frame` | `Frame` | `frame` | Scene frame. As a timecode in the export, **which drifts**, see [below](#how-begaze-exports-the-scene-video) |
+| `Aux1` | | | Empty in all exports |
+
+`EPOS` and `GVEC` have x pointing to the wearer's left, y up and z forward. The left eye is at about
+x = 32 mm and the right eye at x = -30 mm, both 24 to 30 mm behind the origin, which thus seems to
+be at or near the scene camera.
+
+Missing data are `0` in exports of BeGaze 3.6.
+
+#### Other columns
+
+| `.idf` | In `read_idf` | Meaning |
+|---|---|---|
+| `GrabSceneIndex` | `sceneFrame` | Scene frame that SMI linked the sample to, see [below](#how-smi-links-samples-to-scene-frames) |
+| `EyeFrame` | `eyeFrame` | Number of the eye image. Skips when an eye image was missed |
+| `* Raw X/Y` | `L.rawPup` | Pupil center in the eye image, in pixels of a 640 × 480 image (the eye videos are 320 × 240). Checked by drawing it on the eye videos |
+| `* CR1 X/Y` ... `* CR6 X/Y` | `L.rawCR1` ... | Reflections of the six lights, same pixels. 0: not found. Checked in the same way |
+| `* valid` | `L.valid` | 0 when the data of the eye are missing |
+| `SynchronizedDate/Time` | `syncTime` | Time of day. Only in the files from server 2.7. Drifts from `Time` by some ms over a recording |
+| `* CCx/y/z`, `* PCx/y/z` | `L.corneaCenter`, `L.pupCenter` | *Probably* center of the cornea and of the pupil in mm: they are in front of the eyeball center (cornea by 5.7 mm) in about the direction of gaze |
+| `* PupCfd` | `L.pupConf` | *Probably* confidence of the pupil detection, up to about 11 |
+| `* ECx/y/z` | `other` | Eyeball center. Same values as `GBP` |
+| `RL POR`, `RR POR` | `other` | Same values as `L POR` and `R POR` |
+| `B GBP`, `B GD` | `other` | Always 0 |
+| `* CD` | `other` | Always 1500 |
+| `* EBU` | `other` | Unknown. Changes slowly, together with the eyeball center |
+| `* CIPx/y` | `other` | Unknown. Looks like a position in the eye image, not on a visible feature |
+
+### How SMI links samples to scene frames
+
+While recording, SMI's software takes the last scene frame that had arrived at the time of the
+sample, adds a fixed number of frames, and stores the result in `GrabSceneIndex`. In the
+recordings:
+
+| Recordings | Frames added | Samples that follow this rule |
+|---|---|---|
+| 60 Hz, server 2.7.1 (also in 29 further recordings) | 3 | at least 99.4% |
+| 30 Hz, server 2.6.0 | 2 | at least 99.5% |
+
+The exceptions that were looked at are samples taken within 1 ms of a frame's arrival.
+
+**The number of frames is hardcoded in SMI's software.** In server 2.8.0.283, the function
+`TaskManagerBehaviourEtg::updateCameraDelays` sets it:
+
+| Eye cameras | Scene camera | Frames added |
+|---|---|---|
+| 30, 60 or 120 Hz | 24 fps | 3 |
+| 120 Hz | 30 fps | 3 |
+| 30 or 60 Hz | 30 fps | 3 for ETG 2.5 or newer, otherwise 2 |
+| any, in "direct gaze" mode | any | 0 |
+| other rates | other rates | 0 |
+
+The same is reported for servers 2.7.1.226 and 2.8.0.288, but was not checked here. The code of
+server 2.6.0 was not available. As newer versions add 3 frames at 30 Hz and 24 fps, the 2 frames
+in the 30 Hz recordings are due to the older version, not to the sampling rate.
+
+This table is background information only. `sync_to_video` does not use it, as `GrabSceneIndex` already
+includes the added frames.
+
+**In ms:** the last frame arrived half a frame period before the sample on average, so the linked
+frame is timestamped (3 - 0.5) × 41.68 = 104 ms after the sample on average, or
+(2 - 0.5) × 41.68 = 63 ms when 2 frames are added. This means that you **should not link samples
+to the frame with the closest timestamp**, that is off by two to three frames.
+
+`Frame` is the same number counted from the first frame of the video (from 0), except in two of the
+three 30 Hz recordings, where it is one higher than it should be.
+
+### Timing of scene frames
+
+- `*-recording.avi` is the original scene video, as written by SMI's software while recording. It is
+  not the video that BeGaze exports, for that see [below](#how-begaze-exports-the-scene-video).
+- The times in `*-recording.avi` (which is a Matroska file) are not when the frames were taken: SMI's
+  software simply has frame *i* shown at *i*/24 s. In reality, the camera takes a frame every
+  41.683 ms, so the video plays 0.04% too fast. `sync_to_video` takes this into account.
+- **The timestamps in the `.rmf` are precise but not accurate.** They are when a frame arrived, not
+  when it was taken. Intervals between them are mostly 32 or 48 ms, and range from 0.1 to 110 ms.
+  Compared to a regular clock, frames are typically -15 to +25 ms off. In contrast, timestamps of gaze
+  samples are regular to about 0.2 ms at 60 Hz.
+- **Frames can get lost without this showing in `GrabFrameIndex`.** Timestamps then jump by a whole
+  frame period and stay that much later. This did not happen in the eight recordings, but did in 14 of
+  the 29 others, up to 6 times.
+
+### From gaze sample to video time
+
+`sync_to_video` does the following:
+
+1. Fit `time = start + period × (frame + frames lost before it)` to the timestamps in the `.rmf`. The
+   period and the lost frames are estimated for each recording. This removes the jitter.
+2. Add the latency to the time of each sample. By default, this is the mean time between samples and
+   the frames in `GrabSceneIndex` in that recording (about 104 or 63 ms), so that on average the
+   result agrees with SMI.
+3. Interpolate to get the position in the video.
+
+Compared to `GrabSceneIndex`, 16% of samples move to the frame before or after. There are now 2 or 3
+samples for nearly all frames at 60 Hz, instead of 1 to 6.
+
+#### How accurate is it?
+
+**Jitter.** When looking at something while moving the head, gaze should move along with the image.
+The lower the mismatch, the better the timing:
+
+| Recording (60 Hz) | Arrival times | Straight line | `sync_to_video` | Best latency |
+|---|---|---|---|---|
+| 1 | 0.352 | 0.331 | 0.331 | 99 ms |
+| 2 | 0.558 | 0.551 | 0.551 | 101 ms |
+| 3 | 0.466 | 0.444 | 0.444 | 98 ms |
+| 4 | 0.420 | 0.402 | 0.402 | 99 ms |
+| 5, with 6 lost frames | 0.516 | 0.529 | 0.500 | 115 ms |
+| 6, with 5 lost frames | 0.463 | 0.478 | 0.455 | 111 ms |
+
+Without lost frames, the fit is a straight line, so those columns are the same. Close to a lost
+frame (in simulations, up to about 15 frames), timing can be one frame off, as it is not certain
+which one was lost.
+
+**Latency.** By default, any error in SMI's assumed delay is also in the output:
+
+- **60 Hz:** the best latency in the test above is 98 to 115 ms, which is around SMI's 104 ms. The test
+  is biased, as the eyes follow the head by around 10 ms, which makes the latency seem shorter than
+  it is. So there is no reason to deviate from SMI's value, but it is uncertain by about 10 ms.
+- **30 Hz, server 2.6.0:** not tested, there was hardly any head movement in the recordings. As newer
+  versions add one frame more for the same cameras, the output **may be one frame (42 ms) off**.
+- **Direct gaze mode:** SMI adds 0 frames, so gaze is likely linked to video that is 2 to 3 frames too
+  early. `sync_to_video` warns when it finds this. No such recordings were available.
+
+To measure the latency, record an event with known timing in both the scene and eye cameras, such as a
+flash of light. Then pass it as `latency`, in ms.
+
+#### Beware when reading the video
+
+This is about `*-recording.avi`. Most recordings do not start with a key frame. FFmpeg, and software
+that uses it such as OpenCV, skips the frames up to and including the first key frame (2 to 15 frames).
+The times of the frames that you do get are correct, but counting them gives a number that is too low.
+
+**The frame numbers of OpenCV are such a count, so they are wrong**: the first frame it returns is
+number 0, whichever frame of the recording it is. Use the time of the frame instead, which is correct:
+
+```python
+ok, image = video.read()
+frame = round(video.get(cv2.CAP_PROP_POS_MSEC) / 1000 * 24)     # same numbering as sync["frame"]
+```
+
+Seeking in OpenCV has the same problem, both by frame number and by time: you end up as many frames too
+late as were skipped at the start. To get a given frame, seek to frame number
+`frame - (sync["firstKeyFrame"] + 1)`. This does not work for about the first two seconds of the video,
+where you get one of its first frames instead. Read from the start to get those. In either case, use the
+time as above to check which frame you got. (Tested with OpenCV 5.1. For one recording, five versions
+from 4.5.4 to 4.10 were also checked, and gave the same counts and times.)
+
+### How BeGaze exports the scene video
+
+The export is resampled, following the gaze samples:
+
+1. Frame *k* of the export is at the time of the first sample + *k* × 41666 µs.
+2. The last sample at or before that time is taken.
+3. The frame of the recording with that sample's `Frame` (from 0) is shown.
+
+The number of frames is `floor((last - first sample time) / 41666 µs) + 1`, which is exact for all
+seven exports. Of the frames that could be identified by their content, this rule gives the right one
+for 99.8 to 100% at 60 Hz, and 97.6 to 99.0% at 30 Hz.
+
+Consequences:
+
+- 12 to 17% of the recorded frames are not in the export, and about as many are in there twice.
+- Time 0 is the first gaze sample, not the first frame of the recording.
+- The export shifts by about one frame per two minutes compared to the recording, as the camera's
+  frame period is 41683 µs, not 41666 µs.
+- Where `Frame` is one too high (see above), the frames are one too late.
+- The MPEG-4 exports (BeGaze 3.6) are one further frame late when decoded with FFmpeg.
+
+The timecode in the `Frame` column of the text export (`hh:mm:ss:ff`) is ahead of `Frame` in the
+`.idf` by up to 3 frames after a few minutes: it skips a frame number about every 45 to 120 s. The
+formula was not found. Use the `.idf`.
+
+## Tests
 
 ```
 matlab -batch "runtests('tests/test_readIDF.m')"
 python tests/test_read_idf.py
+python tests/test_read_etg.py
 ```
 
-To test with another IDF file, put it in `tests/data` with a reference made with
-[tests/smi_reference.cs](tests/smi_reference.cs).
+The first two compare the output for iView X files to that of SMI's own reader. To test with another
+file, put it in `tests/data` with a reference made with
+[tests/smi_reference.cs](tests/smi_reference.cs). The last uses synthetic files.
 
-Thanks to Raimondas Zemblys for helpful discussion and giving me the info I
-needed to get started with this!
+## Thanks
+
+Thanks to Raimondas Zemblys for helpful discussion and giving me the info I needed to get started with
+this, and to Mohammadhossein Salari for help with figuring out the idf format!

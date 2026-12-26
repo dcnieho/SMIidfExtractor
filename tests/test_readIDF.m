@@ -132,8 +132,13 @@ function testNotIDF(testCase)
 verifyError(testCase,@() readIDF('doesNotExist.idf'),'readIDF:cannotOpen');
 verifyError(testCase,@() readIDF(writeBytes(testCase,[])),'readIDF:corruptHeader');
 verifyError(testCase,@() readIDF(writeBytes(testCase,[4 zeros(1,100)])),'readIDF:unsupportedVersion');
-verifyError(testCase,@() readIDF(writeBytes(testCase,[1 zeros(1,100)])),'readIDF:unsupportedVersion');
+verifyError(testCase,@() readIDF(writeBytes(testCase,[1 zeros(1,14) 1 zeros(1,100)])),'readIDF:unsupportedVersion');
 verifyError(testCase,@() readIDF(writeBytes(testCase,[9 0 0 0])),'readIDF:corruptHeader');
+end
+
+function testETGFile(testCase)
+% not supported, should refer to the Python version
+verifyError(testCase,@() readIDF(writeBytes(testCase,[1 zeros(1,15) 'yaO+srrw'])),'readIDF:etgFile');
 end
 
 function data = readBytes(file)

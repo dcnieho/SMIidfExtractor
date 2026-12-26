@@ -4,4 +4,5 @@
 *.swp
 *.bak
 /from rz
+/etg
 __pycache__/

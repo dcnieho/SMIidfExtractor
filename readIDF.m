@@ -25,7 +25,10 @@ function recording = readIDF(filename)
 %     headPos [x y z], headOri [a b c], aux (cellstr), trigger
 % Fields for data that are not in the file are absent (strings: empty).
 %
-% The file format is described in idf_format.md
+% Files from SMI's Eye Tracking Glasses are not supported, use read_idf.py for
+% these.
+%
+% The file format is described in readme.md
 
 fid = fopen(filename,'rb');
 if fid==-1
@@ -33,6 +36,11 @@ if fid==-1
 end
 data = fread(fid,inf,'*uint8');
 fclose(fid);
+
+% encrypted files from SMI's Eye Tracking Glasses start with 1, then 15 zeros
+if length(data)>=16 && data(1)==1 && all(data(2:16)==0)
+    error('readIDF:etgFile','"%s" is an encrypted file from SMI''s Eye Tracking Glasses, which readIDF does not support. Use the Python version instead: read_idf.py. See readme.md for how',filename);
+end
 
 [recording,pos]        = readHeader(data);
 [recording.msgs,recording.samples,recording.subject,recording.description] = ...

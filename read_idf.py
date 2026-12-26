@@ -1,9 +1,25 @@
-"""Read SMI iView X data files (.idf), format versions 7, 8 and 9.
+"""Read SMI data files (.idf): iView X format versions 7, 8 and 9, and the
+encrypted files of SMI's Eye Tracking Glasses (ETG).
 
     from read_idf import read_idf
     recording = read_idf("file.idf")
 
-The output has the same contents and names as that of readIDF.m, as nested dicts:
+For ETG recordings, there are also functions to read the .rmf files that go with
+the videos, to export the encrypted files to text, and to express the time of gaze
+samples in time of the scene video:
+
+    read_rmf("1-1-recording.avi.rmf")
+    export_rmf("1-1-recording.avi.rmf", "1-1-recording.avi.rmf.txt")
+    sync_to_video(read_idf("1-1-recording.idf"), read_rmf("1-1-recording.avi.rmf"))
+    export_synced("1-1-recording.idf", "1-1-synced.tsv")
+
+or from the command line:
+
+    python read_idf.py text -o outdir *.rmf *.idf
+    python read_idf.py sync -o outdir *-recording.idf
+
+For iView X files, the output of read_idf has the same contents and names as that of
+readIDF.m, as nested dicts:
 
     idfVersion, datetime (datetime.datetime), scrPix [w h], subject, description,
     computerName, osVersion, iViewVersion, fs (Hz), sampleInterval (microseconds),
@@ -28,14 +44,32 @@ The output has the same contents and names as that of readIDF.m, as nested dicts
 
 Keys for data that are not in the file are absent (strings: empty).
 
-The file format is described in idf_format.md. Requires Python 3.10+ and numpy.
+For ETG files the same names are used where the data are the same. Differences:
+    idfVersion is 10 (what BeGaze calls it), header has all header fields as text
+    samples.L and samples.R further have pupRadius (mm), pupConf, valid,
+    corneaCenter and pupCenter [x y z], and rawCR1 to rawCR6. Zeros in the latter
+    mean that the reflection was not found
+    samples.B has gaze [x y] for both eyes together
+    samples.frame, eyeFrame, sceneFrame: frame numbers, see readme.md
+    samples.syncTime (datetime64, not in all files): time of day
+    samples.other: all further columns, by their name in the file
+    msgs.setNum is the trial number
+Missing data are NaN.
+
+The file formats are described in readme.md. Requires
+Python 3.10+ and numpy, and for ETG files also cryptography (version 43 or newer).
 """
 
 from __future__ import annotations
 
+import argparse
+import base64
+import binascii
 import re
 import struct
+import sys
 import warnings
+import zlib
 from datetime import datetime, timedelta
 from os import PathLike
 from pathlib import Path
@@ -43,13 +77,36 @@ from typing import Any
 
 import numpy as np
 
-__all__ = ["IDFError", "read_idf"]
+__all__ = ["IDFError", "export_rmf", "export_synced", "read_idf", "read_rmf", "sync_to_video"]
 
 _SUPPORTED_VERSIONS = (7, 8, 9)
 _UNITS = ("px", "mm", "px^2", "mm^2", "deg")
 _UNIT_NAMES = ("eyeX", "eyeY", "diameterX", "diameterY",
                "gazeX", "gazeY", "headPosition", "headOrientation")
 _SEPARATORS = ("unknown", "trial", "message")
+
+
+# ETG files: this header, then Base64(Blowfish-CBC(gzip(text))). The key and IV are
+# fixed, they are defaults in SMI's iView NG library, see readme.md
+_ETG_HEADER = b"\x01" + bytes(15)
+_ETG_KEY = bytes.fromhex("1b0a4c3b2a19084a3928170648372615")
+_ETG_IV = bytes.fromhex("4a102d4a102d4a10")
+
+# name in output: columns in file, without the L or R they start with
+_ETG_EYE_COLUMNS = {
+    "rawPup": ("Raw X", "Raw Y"),
+    "pupDiam": ("Dia X [px]", "Dia Y [px]"),
+    "pupRadius": ("PupRad",),
+    "pupConf": ("PupCfd",),
+    **{f"rawCR{i}": (f"CR{i} X", f"CR{i} Y") for i in range(1, 7)},
+    "gaze": ("POR X [px]", "POR Y [px]"),
+    "eyePos": ("GBP X", "GBP Y", "GBP Z"),
+    "gazeVec": ("GD X", "GD Y", "GD Z"),
+    "corneaCenter": ("CCx", "CCy", "CCz"),
+    "pupCenter": ("PCx", "PCy", "PCz"),
+    "valid": ("valid",),
+}
+_ETG_FRAME_COLUMNS = {"frame": "Frame", "eyeFrame": "EyeFrame", "sceneFrame": "GrabSceneIndex"}
 
 
 class IDFError(ValueError):
@@ -66,6 +123,8 @@ def read_idf(filename: str | PathLike[str]) -> dict[str, Any]:
 
 
 def _parse(data: bytes) -> dict[str, Any]:
+    if data.startswith(_ETG_HEADER):
+        return _parse_etg(*_decrypt(data))
     recording, pos = _read_header(data)
     recording.update(_read_records(data, pos, recording["idfVersion"], recording["columns"]))
     return recording
@@ -329,3 +388,385 @@ def _read_records(data: bytes, pos: int, version: int, columns: list[str]) -> di
         "setNum": set_num,
     }
     return {"msgs": msgs, "samples": samples, "subject": subject, "description": description}
+
+
+# ---------------------------------------------------------------------------
+# Eye Tracking Glasses, see readme.md
+# ---------------------------------------------------------------------------
+
+
+def _decrypt(data: bytes) -> tuple[str, bool]:
+    """Get the text in an encrypted file, and whether that text is complete."""
+    try:
+        from cryptography.hazmat.decrepit.ciphers.algorithms import Blowfish
+        from cryptography.hazmat.primitives.ciphers import Cipher, modes
+    except ImportError as err:
+        raise ImportError("Reading files from SMI's Eye Tracking Glasses requires the "
+                          "cryptography package, version 43 or newer") from err
+
+    if not data.startswith(_ETG_HEADER):
+        raise IDFError("Not an encrypted file from SMI's Eye Tracking Glasses")
+    data = data[len(_ETG_HEADER):]
+    try:
+        # if file is cut off, use all that is complete
+        encrypted = base64.b64decode(data[:len(data) // 4 * 4], validate=True)
+    except binascii.Error as err:
+        raise IDFError(f"Corrupt file: not valid Base64 ({err})") from None
+    decryptor = Cipher(Blowfish(_ETG_KEY), modes.CBC(_ETG_IV)).decryptor()
+    compressed = decryptor.update(encrypted[:len(encrypted) // 8 * 8]) + decryptor.finalize()
+    # stops at the end of the gzip data, so there is no need to remove the padding after it
+    gz = zlib.decompressobj(wbits=31)
+    try:
+        text = gz.decompress(compressed)
+    except zlib.error as err:
+        raise IDFError(f"Corrupt file: decrypted data cannot be decompressed ({err})") from None
+    if not gz.eof:
+        warnings.warn("File is cut off. Returning the data before that point", stacklevel=4)
+    return text.decode("latin-1"), gz.eof
+
+
+def _split_text(text: str, complete: bool) -> tuple[list[str], list[str]]:
+    """Get header lines, without the ## they start with, and the other lines."""
+    lines = text.split("\n")
+    if not complete:
+        lines.pop()     # may be partial
+    lines = [line.rstrip("\r") for line in lines]
+    return ([line[2:].strip(" ") for line in lines if line.startswith("##")],
+            [line for line in lines if line and not line.startswith("##")])
+
+
+def _parse_etg(text: str, complete: bool = True) -> dict[str, Any]:
+    header_lines, lines = _split_text(text, complete)
+    header = {}
+    for line in header_lines:
+        key, sep, value = line.partition(":")
+        if sep:
+            header[key] = value.strip()
+    if not lines or not lines[0].startswith("Time\tType\tTrial"):
+        raise IDFError("Corrupt file: no line with column names")
+
+    def numbers(key: str) -> np.ndarray:
+        return np.array([int(x) for x in header[key].split()], np.int32)
+
+    rec: dict[str, Any] = {"idfVersion": 10, "header": header, "subject": header.get("Subject", ""),
+                           "description": header.get("Description", ""),
+                           "iViewVersion": header.get("Revision", "")}
+    try:
+        rec["datetime"] = datetime.strptime(header["Date"], "%d.%m.%Y %H:%M:%S")
+        rec["scrPix"] = numbers("Calibration Area")
+        rec["fs"] = float(header["Sample Rate"])
+        rec["geom"] = {"headDist": int(header["Head Distance [mm]"]), "scrSz": numbers("Stimulus Dimension [mm]")}
+    except (KeyError, ValueError) as err:
+        raise IDFError(f"Corrupt header: {err!r}") from None
+
+    columns = lines[0].split("\t")
+    rows = [line.split("\t") for line in lines[1:]]
+    # no file with anything but samples has been seen. In SMI's other text files,
+    # messages are "time MSG trial # Message: text"
+    others = [row for row in rows if row[1] != "SMP"]
+    rows = [row for row in rows if row[1] == "SMP"]
+    if any(len(row) != len(columns) for row in rows):
+        raise IDFError("Corrupt file: number of values in a row does not match number of columns")
+    values = dict(zip(columns, zip(*rows))) if rows else {c: () for c in columns}
+    rec["columns"] = columns
+    rec["msgs"] = {
+        "timeStamp": np.array([int(row[0]) for row in others], np.uint64),
+        "msg": ["\t".join(row[3:]).removeprefix("# Message: ") for row in others],
+        "setNum": np.array([int(row[2]) for row in others], np.uint32),
+    }
+
+    used = {"Time", "Type", "Trial"}
+
+    def get(names: tuple[str, ...], dtype: type = float) -> np.ndarray:
+        used.update(names)
+        out = np.column_stack([np.array(values[c], dtype) for c in names])
+        return out if len(names) > 1 else out[:, 0]
+
+    samples: dict[str, Any] = {"timestamp": np.array(values["Time"], np.uint64),
+                               "setNum": np.array(values["Trial"], np.uint32)}
+    for eye in "LR":
+        for field, names in _ETG_EYE_COLUMNS.items():
+            names = tuple(f"{eye} {c}" for c in names)
+            if all(c in values for c in names):
+                samples.setdefault(eye, {})[field] = get(names)
+        if eye in samples and "valid" in samples[eye]:
+            samples[eye]["valid"] = samples[eye]["valid"] == 1
+    if "B POR X [px]" in values:
+        samples["B"] = {"gaze": get(("B POR X [px]", "B POR Y [px]"))}
+    for field, name in _ETG_FRAME_COLUMNS.items():
+        if name in values:
+            samples[field] = get((name,), np.int64)
+    if "SynchronizedDate" in values and "SynchronizedTime" in values:
+        used.update(("SynchronizedDate", "SynchronizedTime"))
+        samples["syncTime"] = np.array([f"{d.replace('.', '-')}T{t}" for d, t in zip(
+            values["SynchronizedDate"], values["SynchronizedTime"])], "datetime64[ms]")
+    samples["other"] = {}
+    for name in columns:
+        if name not in used:
+            try:
+                samples["other"][name] = np.array(values[name], float)
+            except ValueError:
+                samples["other"][name] = np.array(values[name], object)
+    rec["samples"] = samples
+    return rec
+
+
+def read_rmf(filename: str | PathLike[str]) -> dict[str, Any]:
+    """Read an .rmf file, which has the time of each frame in the video it belongs to.
+
+    Returns a dict with header (dict with all header fields) and one array per column,
+    with SMI's names for these. There is one row per video frame (or chunk of audio).
+    GrabTimestampNanosec is in nanoseconds, on the same clock as samples.timestamp in
+    the .idf file, which is in microseconds.
+    """
+    header_lines, lines = _split_text(*_decrypt(Path(filename).read_bytes()))
+    header: dict[str, Any] = {}
+    for line in header_lines:
+        key, sep, value = line.partition("=")
+        if sep:
+            value = value.strip('"')
+            for kind in (int, float):
+                try:
+                    value = kind(value)
+                    break
+                except ValueError:
+                    pass
+            header.setdefault(key, value)
+    if "Column Format" not in header:
+        raise IDFError("Not an .rmf file, or corrupt header: no column names")
+    # one column is given as IsKeyFrame={yES,nO,uNKNOWN)
+    columns = [c.partition("=")[0] for c in header["Column Format"].split("\t")]
+    rows = [line.split("\t") for line in lines]
+    if any(len(row) != len(columns) for row in rows):
+        raise IDFError("Corrupt file: number of values in a row does not match number of columns")
+    out: dict[str, Any] = {"header": header}
+    for name, col in zip(columns, zip(*rows) if rows else [()] * len(columns)):
+        out[name] = np.array(col) == "y" if name == "IsKeyFrame" else np.array(col, np.int64)
+    return out
+
+
+def export_rmf(filename: str | PathLike[str], outfile: str | PathLike[str], overwrite: bool = False) -> None:
+    """Write contents of an .rmf file as text. Also works for .idf files of the glasses.
+
+    The text is as SMI stored it: header lines starting with ##, then tab-separated
+    values.
+    """
+    text, _ = _decrypt(Path(filename).read_bytes())
+    with open(outfile, "wb" if overwrite else "xb") as f:
+        f.write(text.encode("latin-1"))
+
+
+def _frame_clock(time: np.ndarray, frame: np.ndarray,
+                 nominal: float) -> tuple[np.ndarray, float, np.ndarray]:
+    """Get when each frame would have arrived without jitter, from when they arrived.
+
+    The camera runs at a constant rate, but frames arrive up to tens of ms early or
+    late. Also, frames get lost, without this showing in their numbering: from there on
+    all frames are a whole number of periods later. So fit
+        time = start + period * (frame + number of frames lost before it)
+    frame is the number of each frame, nominal the approximate period. Returns fitted times, period, and number of
+    frames lost before each frame, besides those missing from the numbering.
+    """
+    n = len(time)
+    frame = frame - frame[0]
+    lost = np.zeros(n, int)
+    t = time - time[0]
+    if n < 100:
+        # too short to determine the period
+        return time[0] + np.median(t - nominal * frame) + nominal * frame, nominal, lost
+
+    # losing whole periods does not change the phase, so get period from that
+    periods = nominal * (1 + np.arange(-2000, 2001, 5) * 1e-6)
+    mean_phase = np.array([np.exp(2j * np.pi * t / p).mean() for p in periods])
+    best = np.abs(mean_phase).argmax()
+    period = float(periods[best])
+    start = float(np.angle(mean_phase[best])) / (2 * np.pi) * period
+
+    for i_iter in range(10):
+        # find number of lost frames that explains the times best, given that it cannot
+        # decrease (dynamic programming). A loss has to improve the fit by 10 periods
+        late = (t - start) / period - frame
+        states = np.arange(np.floor(late.min()) - 1, np.ceil(late.max()) + 2)
+        cost = np.minimum(np.abs(late[:, None] - states), 1.5)
+        step = states[:, None] - states
+        step = np.where(step >= 0, 10 * step, np.inf)
+        total = cost[0]
+        previous = np.zeros(cost.shape, int)
+        for i in range(1, n):
+            options = total + step
+            previous[i] = options.argmin(1)
+            total = options.min(1) + cost[i]
+        state = int(total.argmin())
+        new = np.empty(n, int)
+        for i in range(n - 1, -1, -1):
+            new[i] = states[state]
+            state = previous[i, state]
+        done = i_iter > 0 and np.array_equal(new, lost)
+        lost = new
+        ok = np.abs(t - start - period * (frame + lost)) < period
+        period, start = (float(x) for x in np.polyfit((frame + lost)[ok], t[ok], 1))
+        if done:
+            break
+    return time[0] + start + period * (frame + lost), period, lost - lost[0]
+
+
+def sync_to_video(recording: dict[str, Any], scene: dict[str, Any],
+                  latency: float | None = None) -> dict[str, Any]:
+    """Express time of the gaze samples in time of the scene video as recorded.
+
+    recording: output of read_idf for <name>-recording.idf
+    scene:     output of read_rmf for <name>-recording.avi.rmf
+    latency:   how much later (ms) a scene frame is timestamped than a gaze sample of
+               the same moment. Default: that which SMI uses, on average
+
+    Returns a dict with, for each sample:
+        videoTime   time in the video (s). At this time, the video shows the frame that
+                    was taken closest in time to the sample. Can be before the start
+                    or after the end of the video
+        frame       that frame, counting from 0. -1 if not in the video
+        frameTime   when that frame starts in the video (s), NaN if not in the video
+        smiFrame    frame that SMI's software linked the sample to. Is less precise, as
+                    it was determined from when frames arrived, see readme.md.
+                    -1 if not in the video
+    and
+        latency         as used (ms)
+        smiDelay        number of frames SMI's software added to the last frame that had
+                        arrived to get smiFrame. Normally 2 or 3, None if unknown
+        framePeriod     time between frames when recording (ms)
+        frameRate       of the video file (Hz)
+        frameClock      time for each frame, with jitter removed (ms)
+        lostBefore      frames that come directly after one or more lost frames
+        firstKeyFrame   video players cannot show frames before this one
+
+    Frames are those in the file. Some software, such as OpenCV, does not return the
+    frames up to the first key frame. Then don't count frames but use their time.
+    """
+    if "sceneFrame" not in recording["samples"]:
+        raise ValueError("Recording has no scene frame numbers, is it from the Eye Tracking Glasses?")
+    if "IsKeyFrame" not in scene:
+        raise ValueError("Not the .rmf file of a scene video")
+    grab = scene["GrabFrameIndex"]
+    n_frame = len(grab)
+    if n_frame < 2:
+        raise ValueError("Scene video has fewer than two frames")
+    if np.any(np.diff(grab) < 1):
+        raise ValueError("Corrupt .rmf file: scene frame numbers do not increase")
+    fps = float(scene["header"]["Desired Codec Framerate"])
+    arrived = scene["GrabTimestampNanosec"] / 1e6
+    clock, period, lost = _frame_clock(arrived, grab, 1000 / fps)
+
+    time = recording["samples"]["timestamp"] / 1e3
+    # look frames up by number, as numbers may be missing from the video
+    smi_number = recording["samples"]["sceneFrame"]
+    smi_frame = np.minimum(np.searchsorted(grab, smi_number), n_frame - 1)
+    smi_frame = np.where(grab[smi_frame] == smi_number, smi_frame, -1)
+
+    during = (time >= arrived[0]) & (time <= arrived[-1])
+    last = np.searchsorted(arrived, time[during], side="right") - 1
+    smi_delay = int(np.median(smi_number[during] - grab[last])) if during.any() else None
+    if latency is None:
+        ok = smi_frame >= 0
+        if not ok.any():
+            raise ValueError("None of the samples belong to a frame in the video, are these files "
+                             "from the same recording?")
+        latency = float(np.mean(clock[smi_frame[ok]] - time[ok]))
+        if smi_delay is not None and smi_delay < 1:
+            warnings.warn("SMI's software did not correct for the delay of the scene camera in this "
+                          "recording, as it does in direct gaze mode. Gaze is thus likely matched to "
+                          "video that is 2 to 3 frames too early. Provide latency to correct this",
+                          stacklevel=2)
+
+    # position in the video, in frames. Whole numbers are when a frame was taken
+    t = time + latency
+    pos = np.interp(t, clock, np.arange(n_frame))
+    pos = np.where(t < clock[0], (t - clock[0]) / period, pos)
+    pos = np.where(t > clock[-1], n_frame - 1 + (t - clock[-1]) / period, pos)
+    # a frame is shown from its own time until that of the next. Shift by half a frame so
+    # that it is shown for the samples closest to it, instead of for those after it
+    frame = np.floor(pos + .5).astype(int)
+    in_video = (frame >= 0) & (frame < n_frame)
+    return {
+        "videoTime": (pos + .5) / fps,
+        "frame": np.where(in_video, frame, -1),
+        "frameTime": np.where(in_video, frame / fps, np.nan),
+        "smiFrame": smi_frame,
+        "latency": latency,
+        "smiDelay": smi_delay,
+        "framePeriod": period,
+        "frameRate": fps,
+        "frameClock": clock,
+        "lostBefore": np.flatnonzero(np.diff(lost + grab) > 1) + 1,
+        "firstKeyFrame": int(scene["IsKeyFrame"].argmax()) if scene["IsKeyFrame"].any() else 0,
+    }
+
+
+def export_synced(idf_file: str | PathLike[str], outfile: str | PathLike[str],
+                  rmf_file: str | PathLike[str] | None = None, latency: float | None = None,
+                  overwrite: bool = False) -> dict[str, Any]:
+    """Write gaze data with time in the scene video to a tab-separated text file.
+
+    See sync_to_video for the first columns and for what is returned. Pupil diameter is
+    in mm. By default, the .rmf file is the one that goes with the .idf file.
+    """
+    idf_file = Path(idf_file)
+    recording = read_idf(idf_file)
+    sync = sync_to_video(recording, read_rmf(rmf_file or idf_file.with_suffix(".avi.rmf")), latency)
+    samples = recording["samples"]
+
+    cols = [("timestamp_us", samples["timestamp"], "%d"), ("video_time_s", sync["videoTime"], "%.6f"),
+            ("frame", sync["frame"], "%d"), ("frame_time_s", sync["frameTime"], "%.6f"),
+            ("smi_frame", sync["smiFrame"], "%d")]
+    for eye in "BLR":
+        data = samples.get(eye, {})
+        for field, name, axes, fmt in (("gaze", "gaze", "xy", "%.2f"), ("eyePos", "eye_pos", "xyz", "%.3f"),
+                                       ("gazeVec", "gaze_vec", "xyz", "%.5f")):
+            if field in data:
+                cols += [(f"{eye}_{name}_{ax}", data[field][:, i], fmt) for i, ax in enumerate(axes)]
+        if "pupRadius" in data:
+            cols.append((f"{eye}_pupil_diameter_mm", 2 * data["pupRadius"], "%.2f"))
+        if "valid" in data:
+            cols.append((f"{eye}_valid", data["valid"], "%d"))
+    with open(outfile, "w" if overwrite else "x", encoding="utf-8", newline="\n") as f:
+        f.write("\t".join(name for name, _, _ in cols) + "\n")
+        fmt = "\t".join(fmt for _, _, fmt in cols) + "\n"
+        f.writelines(fmt % row for row in zip(*(values.tolist() for _, values, _ in cols)))
+    return sync
+
+
+def _main() -> None:
+    parser = argparse.ArgumentParser(description="Export files from SMI's Eye Tracking Glasses.")
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action, text in (("text", "write contents of .rmf and .idf files as text"),
+                         ("sync", "write gaze data in .idf files with time in the scene video")):
+        p = sub.add_parser(action, help=text, description=text)
+        p.add_argument("files", nargs="+", type=Path)
+        p.add_argument("-o", "--outdir", required=True, type=Path)
+        p.add_argument("--overwrite", action="store_true", help="overwrite existing files")
+    sub.choices["sync"].add_argument("--latency", type=float, help="in ms, see sync_to_video. "
+                                     "Default: that which SMI uses, on average")
+    args = parser.parse_args()
+
+    # expand wildcards, as Windows shells don't
+    files = [f for file in args.files for f in (
+        sorted(file.parent.glob(file.name)) if "*" in file.name else [file])]
+    if not files:
+        parser.error("no files found")
+    args.outdir.mkdir(parents=True, exist_ok=True)
+    for file in files:
+        try:
+            if args.action == "text":
+                out = args.outdir / f"{file.name}.txt"
+                export_rmf(file, out, args.overwrite)
+                info = ""
+            else:
+                out = args.outdir / f"{file.stem}.synced.tsv"
+                sync = export_synced(file, out, latency=args.latency, overwrite=args.overwrite)
+                info = (f" (latency {sync['latency']:.1f} ms, SMI's delay {sync['smiDelay']} frames, frame period {sync['framePeriod']:.4f} ms, "
+                        f"frames lost at {len(sync['lostBefore'])} places)")
+        except (OSError, ValueError, ImportError) as err:
+            sys.exit(f"error: {file}: {err}")
+        print(f"{file} -> {out}{info}")
+
+
+if __name__ == "__main__":
+    _main()
