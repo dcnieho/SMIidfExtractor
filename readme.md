@@ -1,3 +1,7 @@
+[![Downloads](https://static.pepy.tech/badge/idf_exporter)](https://pepy.tech/project/idf_exporter)
+[![PyPI Latest Release](https://img.shields.io/pypi/v/idf_exporter.svg)](https://pypi.org/project/idf_exporter/)
+[![image](https://img.shields.io/pypi/pyversions/idf_exporter.svg)](https://pypi.org/project/idf_exporter/)
+
 # Reading SMI's .idf files
 
 Code to read eye tracking data files (`.idf`) from SMI, and a description of what is in them.
