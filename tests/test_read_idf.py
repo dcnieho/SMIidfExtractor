@@ -12,8 +12,8 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).parent
-sys.path.insert(0, str(HERE.parent))
-from read_idf import _UNITS, IDFError, _parse, read_idf  # noqa: E402
+sys.path.insert(0, str(HERE.parent / "src"))
+from idf_exporter.reader import _UNITS, IDFError, _parse, read_idf  # noqa: E402
 
 FILES = sorted((HERE / "data").glob("*.idf"))
 

@@ -15,8 +15,8 @@ import numpy as np
 from cryptography.hazmat.decrepit.ciphers.algorithms import Blowfish
 from cryptography.hazmat.primitives.ciphers import Cipher, modes
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-import read_idf as ri  # noqa: E402
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+from idf_exporter import reader as ri  # noqa: E402
 
 PERIOD = 41.683     # ms
 LATENCY = 104.2     # ms

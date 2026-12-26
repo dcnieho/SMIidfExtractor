@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "idf_exporter"
+version = "1.0.0"
+description = "Read SMI eye tracking data files (.idf), from iView X and from SMI's Eye Tracking Glasses"
+readme = "readme.md"
+requires-python = ">=3.10"
+authors = [
+    { name = "Diederick Niehorster", email = "diederick_c.niehorster@humlab.lu.se" },
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "numpy",
+    "cryptography>=43",
+]
+
+[project.urls]
+"Source Code" = "https://github.com/dcnieho/SMIidfExtractor"
+
+[project.scripts]
+idf-exporter = "idf_exporter.reader:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

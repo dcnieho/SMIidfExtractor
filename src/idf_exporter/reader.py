@@ -1,7 +1,7 @@
 """Read SMI data files (.idf): iView X format versions 7, 8 and 9, and the
 encrypted files of SMI's Eye Tracking Glasses (ETG).
 
-    from read_idf import read_idf
+    from idf_exporter import read_idf
     recording = read_idf("file.idf")
 
 For ETG recordings, there are also functions to read the .rmf files that go with
@@ -15,8 +15,8 @@ samples in time of the scene video:
 
 or from the command line:
 
-    python read_idf.py text -o outdir *.rmf *.idf
-    python read_idf.py sync -o outdir *-recording.idf
+    python -m idf_exporter text -o outdir *.rmf *.idf
+    python -m idf_exporter sync -o outdir *-recording.idf
 
 For iView X files, the output of read_idf has the same contents and names as that of
 readIDF.m, as nested dicts:
@@ -56,8 +56,7 @@ For ETG files the same names are used where the data are the same. Differences:
     msgs.setNum is the trial number
 Missing data are NaN.
 
-The file formats are described in readme.md. Requires
-Python 3.10+ and numpy, and for ETG files also cryptography (version 43 or newer).
+The file formats are described in readme.md.
 """
 
 from __future__ import annotations
@@ -733,8 +732,8 @@ def export_synced(idf_file: str | PathLike[str], outfile: str | PathLike[str],
     return sync
 
 
-def _main() -> None:
-    parser = argparse.ArgumentParser(description="Export files from SMI's Eye Tracking Glasses.")
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="idf-exporter", description="Export files from SMI's Eye Tracking Glasses.")
     sub = parser.add_subparsers(dest="action", required=True)
     for action, text in (("text", "write contents of .rmf and .idf files as text"),
                          ("sync", "write gaze data in .idf files with time in the scene video")):
@@ -766,7 +765,3 @@ def _main() -> None:
         except (OSError, ValueError, ImportError) as err:
             sys.exit(f"error: {file}: {err}")
         print(f"{file} -> {out}{info}")
-
-
-if __name__ == "__main__":
-    _main()

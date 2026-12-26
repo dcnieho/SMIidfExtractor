@@ -3,7 +3,7 @@
 Code to read eye tracking data files (`.idf`) from SMI, and a description of what is in them.
 There are two entirely different kinds of `.idf` file:
 
-| Made by | Contents | MATLAB: [readIDF.m](readIDF.m) | Python: [read_idf.py](read_idf.py) |
+| Made by | Contents | MATLAB: [readIDF.m](readIDF.m) | Python: `idf_exporter` |
 |---|---|---|---|
 | iView X, versions 7, 8 and 9 | binary, [described here](#iview-x-files) | yes | yes |
 | Eye Tracking Glasses (ETG) | encrypted text, [described here](#eye-tracking-glasses-files) | no, gives an error | yes, also the `.rmf` files that go with the videos |
@@ -21,11 +21,14 @@ plot(recording.samples.timestamp, recording.samples.L.gaze)
 
 ### Python
 
-Needs Python 3.10 or newer and numpy, and for files from the glasses also `cryptography`
-(version 43 or newer).
+Needs Python 3.10 or newer. To install:
+
+```
+pip install idf_exporter
+```
 
 ```python
-from read_idf import read_idf
+from idf_exporter import read_idf
 recording = read_idf("file.idf")
 recording["samples"]["L"]["gaze"]
 ```
@@ -40,7 +43,7 @@ This gives the time of each gaze sample in the scene video as recorded
 (`*-recording.avi`), so there is no need to export the video from BeGaze:
 
 ```python
-from read_idf import read_idf, read_rmf, sync_to_video
+from idf_exporter import read_idf, read_rmf, sync_to_video
 recording = read_idf("1-1-recording.idf")
 sync = sync_to_video(recording, read_rmf("1-1-recording.avi.rmf"))
 sync["videoTime"]   # s, for each sample
@@ -51,8 +54,8 @@ Or from the command line, to write tab-separated files with synced gaze data, or
 of the encrypted files as text:
 
 ```
-python read_idf.py sync -o outdir *-recording.idf
-python read_idf.py text -o outdir *.rmf *.idf
+idf-exporter sync -o outdir *-recording.idf
+idf-exporter text -o outdir *.rmf *.idf
 ```
 
 See [below](#from-gaze-sample-to-video-time) for how this works and how accurate it is.
@@ -235,7 +238,7 @@ The key and initialization vector are the same for all files, as they are fixed 
 own software. They can be read from the iView NG SDK: disassemble `libiViewNG-LibCore.dll` and
 look at the constructor of `iviewng::CryptoParameter`. It stores the 16-byte key and then a 16-byte
 initialization vector one byte at a time. Blowfish uses only the first 8 bytes of the latter. Both are
-at the top of [read_idf.py](read_idf.py).
+at the top of [reader.py](src/idf_exporter/reader.py).
 
 ### `.rmf` files
 
