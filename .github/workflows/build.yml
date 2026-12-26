@@ -1,0 +1,87 @@
+name: Publish 🐍 package 📦 to PyPI
+
+on:
+  workflow_dispatch:
+  release:
+    types:
+      - "published"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build 📦
+    runs-on: ubuntu-latest
+    steps:
+
+    - name: Clone repo
+      uses: actions/checkout@v7
+
+    - name: Setup python
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.12.x"
+
+    - name: Install pypa/build
+      run: >-
+        python -m
+        pip install --upgrade
+        build
+
+    - name: Build a wheel and a source tarball
+      run: >-
+        python -m
+        build
+        --sdist
+        --wheel
+        --outdir dist/
+
+    - name: Upload packages as workflow artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: dist
+        path: ./dist/
+        if-no-files-found: error
+
+  # the jobs below only run for a release. When started by hand, the package is only built
+  publish:
+    name: Publish 📦 to PyPI
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/idf_exporter
+    permissions:
+      id-token: write   # needed for trusted publishing
+    steps:
+
+    - name: Download packages
+      uses: actions/download-artifact@v8
+      with:
+        name: dist
+        path: dist/
+
+    - name: Publish distribution 📦 to PyPI
+      uses: pypa/gh-action-pypi-publish@v1.14.3
+
+  release-artifact:
+    name: Add wheel to GitHub release
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # needed for adding files to the release
+    steps:
+
+    - name: Download packages
+      uses: actions/download-artifact@v8
+      with:
+        name: dist
+        path: dist/
+
+    - name: Upload wheel as release artifact
+      uses: softprops/action-gh-release@v3
+      with:
+        files: "./dist/*.whl"
