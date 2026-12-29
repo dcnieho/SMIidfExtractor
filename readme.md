@@ -10,7 +10,7 @@ There are two entirely different kinds of `.idf` file:
 | Made by | Contents | MATLAB: [readIDF.m](readIDF.m) | Python: `idf_exporter` |
 |---|---|---|---|
 | iView X, versions 7, 8 and 9 | binary, [described here](#iview-x-files) | yes | yes |
-| Eye Tracking Glasses (ETG) | encrypted text, [described here](#eye-tracking-glasses-files) | no, gives an error | yes, also the `.rmf` files that go with the videos |
+| Eye Tracking Glasses (ETG) | encrypted text, [described here](#eye-tracking-glasses-files) | no, gives an error | yes, also the `.rmf` or `.timestamp.xml` files that go with the videos |
 
 ## Usage
 
@@ -47,19 +47,24 @@ This gives the time of each gaze sample in the scene video as recorded
 (`*-recording.avi`), so there is no need to export the video from BeGaze:
 
 ```python
-from idf_exporter import read_idf, read_rmf, sync_to_video
+from idf_exporter import read_idf, read_timestamps, sync_to_video
 recording = read_idf("1-1-recording.idf")
-sync = sync_to_video(recording, read_rmf("1-1-recording.avi.rmf"))
+sync = sync_to_video(recording, read_timestamps("1-1-recording.avi"))
 sync["videoTime"]   # s, for each sample
 sync["frame"]       # frame shown at that time, from 0
 ```
+
+`read_timestamps` reads the file with the times of the video's frames: `1-1-recording.avi.rmf`, or
+`1-1-recording.avi.timestamp.xml` for older recordings. If there is neither, it returns `None`, and
+`sync_to_video` uses the frame numbers in the `.idf` file instead. It warns when the result may be off,
+see [below](#older-recordings).
 
 Or from the command line, to write tab-separated files with synced gaze data, or the contents
 of the encrypted files as text:
 
 ```
 idf-exporter sync -o outdir *-recording.idf
-idf-exporter text -o outdir *.rmf *.idf
+idf-exporter text -o outdir *.rmf *.timestamp.xml *.idf
 ```
 
 See [below](#from-gaze-sample-to-video-time) for how this works and how accurate it is.
@@ -211,17 +216,27 @@ description are unknown.
 
 - The meaning of the quality, latency, validity and pupil confidence values.
 - How the calibration coefficients are used.
-- Which of the values above occur in practice. Most of this was tested with
-  synthetic files.
+- Which of the values above occur in practice. Most of this was worked out with
+  synthetic files. The readers were also checked on four real recordings (version
+  8 at 1250 Hz, version 9 at 120, 250 and 500 Hz): all values are the same as in
+  the exports of SMI's IDF Converter.
 - Versions 4 to 6. SMI's reader accepts their headers (like version 7, but with
   subject and description strings directly after the version number; version 4
   ends after the stimulus path), but returned no samples from synthetic files.
 
 ## Eye Tracking Glasses files
 
-This is based on eight recordings: five at 60 Hz (recording software, "server", version 2.7.1;
-exported with BeGaze 3.7) and three at 30 Hz (server 2.6.0, BeGaze 3.6). All have a 24 fps scene
-video. Where stated, 29 further 60 Hz recordings made with server 2.7.1 were used.
+This is based on these recordings:
+
+| Recordings | Recording software ("server") | Gaze | Scene video | Times of the scene frames | Exported with |
+|---|---|---|---|---|---|
+| 5 | 2.7.1 | 60 Hz | 24 fps, 1280 × 960 | `.rmf` | BeGaze 3.7 |
+| 3 | 2.6.0 | 30 Hz | 24 fps, 1280 × 960 | `.rmf` | BeGaze 3.6 |
+| 3 | 2.0.1 | 60 Hz | 30 fps, 960 × 720 | `.timestamp.xml` | BeGaze 3.7 |
+| 1 | 1.2.2 | 30 Hz | 24 fps, 1280 × 960 | none | BeGaze 3.2 |
+
+The last two rows are called "older recordings" below. Unless they are mentioned, the text is about the
+first eight. Where stated, 29 further 60 Hz recordings made with server 2.7.1 were used.
 
 In short:
 
@@ -229,13 +244,13 @@ In short:
 - For each gaze sample, the `.idf` has the number of a scene frame. The `.rmf` of the scene
   video has the number and time of arrival of each frame.
 - SMI chose that frame by adding a fixed 2 or 3 frames to the last one that had arrived. This is
-  an assumption about the delay of the scene camera, not a measurement.
+  an assumption about the delay of the scene camera, not a measurement. Older software adds none.
 - Frames arrive with tens of ms of jitter. `sync_to_video` removes it.
 - The video that BeGaze exports is not a frame-by-frame copy. Use `*-recording.avi`.
 
 ### Encryption
 
-Both `.idf` and `.rmf` files are a 16-byte header (`01`, then zeros), followed by
+`.idf`, `.rmf` and `.timestamp.xml` files are a 16-byte header (`01`, then zeros), followed by
 Base64(Blowfish-CBC(gzip(text))).
 
 The key and initialization vector are the same for all files, as they are fixed defaults in SMI's
@@ -259,10 +274,35 @@ the header, on the line `Column Format`.
 - Timestamps are on the same clock as `Time` in the `.idf`, but in ns instead of µs.
 - `FrameCount` at the end of the file is one less than the number of rows.
 
+### `.timestamp.xml` files
+
+Older software makes these instead of `.rmf` files, with the same contents. After decryption it is text that
+looks like XML, but is not valid XML as most values are not in quotes. There is one line per frame:
+
+```
+<Frame AviIndex=0 GrabIndex=167321 GrabTimestampNanosec=5621817810719 AssociatedGrabSceneIndex=167321 KeyFrame=no />
+```
+
+`read_timestamp_xml` returns the same as `read_rmf`, using the names in the `.rmf`:
+
+| `.timestamp.xml` | `.rmf` |
+|---|---|
+| `GrabIndex` | `GrabFrameIndex` |
+| `KeyFrame` (`yes`, `no`, or `unknown` for the eye videos) | `IsKeyFrame` |
+| `AssociatedGrabSceneIndex`, for audio `VideoFrameIndex` | `AssociatedSceneGrabFrameIndex` |
+| `AudioFrameIndex` | `DaVinciAudioFrameIndex` |
+| `AviIndex`, for audio `InFileIndex` | not there, is the number of the row (from 0) |
+
 ### `.idf` files
 
 Header lines start with `##`, then there is a line with column names, then one row per sample. All
-rows seen are samples (`SMP`). Missing values are `NAN`.
+rows seen are samples (`SMP`). Missing values are `NAN`, but some are 0:
+
+- pupil position and size, when the pupil was not found. The eye can then still be marked as valid. This
+  occurs in all recordings, for up to 3% of samples.
+- gaze in the scene video, in the recording made with server 1.2.2.
+
+`read_idf` returns NaN for all of these.
 
 Below, `*` is `L` or `R`. "Same" means that the values in BeGaze's text export were compared to those
 in the `.idf` for all samples, and are equal after rounding.
@@ -293,7 +333,7 @@ Missing data are `0` in exports of BeGaze 3.6.
 
 | `.idf` | In `read_idf` | Meaning |
 |---|---|---|
-| `GrabSceneIndex` | `sceneFrame` | Scene frame that SMI linked the sample to, see [below](#how-smi-links-samples-to-scene-frames) |
+| `GrabSceneIndex` | `sceneFrame` | Scene frame that SMI linked the sample to. Not in the file from server 1.2.2, that only has `Frame`. See [below](#how-smi-links-samples-to-scene-frames) |
 | `EyeFrame` | `eyeFrame` | Number of the eye image. Skips when an eye image was missed |
 | `* Raw X/Y` | `L.rawPup` | Pupil center in the eye image, in pixels of a 640 × 480 image (the eye videos are 320 × 240). Checked by drawing it on the eye videos |
 | `* CR1 X/Y` ... `* CR6 X/Y` | `L.rawCR1` ... | Reflections of the six lights, same pixels. 0: not found. Checked in the same way |
@@ -318,6 +358,7 @@ recordings:
 |---|---|---|
 | 60 Hz, server 2.7.1 (also in 29 further recordings) | 3 | at least 99.4% |
 | 30 Hz, server 2.6.0 | 2 | at least 99.5% |
+| 60 Hz, 30 fps video, server 2.0.1 | 0 | at least 99.6% |
 
 The exceptions that were looked at are samples taken within 1 ms of a frame's arrival.
 
@@ -345,7 +386,7 @@ frame is timestamped (3 - 0.5) × 41.68 = 104 ms after the sample on average, or
 to the frame with the closest timestamp**, that is off by two to three frames.
 
 `Frame` is the same number counted from the first frame of the video (from 0), except in two of the
-three 30 Hz recordings, where it is one higher than it should be.
+three 30 Hz recordings and all three from server 2.0.1, where it is one higher than it should be.
 
 ### Timing of scene frames
 
@@ -366,11 +407,12 @@ three 30 Hz recordings, where it is one higher than it should be.
 
 `sync_to_video` does the following:
 
-1. Fit `time = start + period × (frame + frames lost before it)` to the timestamps in the `.rmf`. The
+1. Fit `time = start + period × (frame + frames lost before it)` to the timestamps of the frames. The
    period and the lost frames are estimated for each recording. This removes the jitter.
 2. Add the latency to the time of each sample. By default, this is the mean time between samples and
    the frames in `GrabSceneIndex` in that recording (about 104 or 63 ms), so that on average the
-   result agrees with SMI.
+   result agrees with SMI. For older recordings, two frames are added to that, see
+   [below](#older-recordings).
 3. Interpolate to get the position in the video.
 
 There are two ways to express the result as a time. At `videoTime`, the video shows the frame that was taken
@@ -406,16 +448,41 @@ which one was lost.
   it is. So there is no reason to deviate from SMI's value, but it is uncertain by about 10 ms.
 - **30 Hz, server 2.6.0:** not tested, there was hardly any head movement in the recordings. As newer
   versions add one frame more for the same cameras, the output **may be one frame (42 ms) off**.
-- **Direct gaze mode:** SMI adds 0 frames, so gaze is likely linked to video that is 2 to 3 frames too
-  early. `sync_to_video` warns when it finds this. No such recordings were available.
+- **SMI added 0 frames:** this is so for older recordings, and in "direct gaze" mode (no such recordings
+  were available). See the next section.
 
 To measure the latency, record an event with known timing in both the scene and eye cameras, such as a
 flash of light. Then pass it as `latency`, in ms.
 
+#### Older recordings
+
+`sync_to_video` gives a warning in each of these cases.
+
+**No correction for the delay of the scene camera.** SMI's older software linked each sample to the last
+frame that had arrived, which is too early. `sync_to_video` therefore adds 2 frames, as later software
+does for similar cameras. In total, the latency is then 63 ms for 24 fps video and 50 ms for 30 fps. This
+may still be off:
+
+- **Server 1.2.2, 24 fps:** the best latency in the test above is 59 ms (95% confidence interval 35 to 82 ms),
+  so this agrees.
+- **Server 2.0.1, 30 fps:** not tested, there was hardly any head movement in the recordings.
+- **Direct gaze mode with newer software:** for 24 fps video, newer software adds 3 frames when not in this mode.
+  So 2 may be one too few.
+
+**No file with the times of the scene frames.** The number in `Frame` goes up when a frame arrives, so the
+time of the samples also tells when that was. The rest is the same as with a file. In the 11 recordings
+that do have a file, both methods agree to within 0.01 frame, except that **the result can be exactly one
+frame off** as `Frame` does not always start at the same number (see
+[above](#how-smi-links-samples-to-scene-frames)). This was so in 2 of the 11 recordings. The length of the video
+is not known, so for samples after its end, `sync["frame"]` can be a frame that is not in the video.
+
+**Other resolution.** The camera calibration in `codec1.bin` is for a 1280 × 960 image. The 960 × 720 video is
+not cropped but scaled, so multiply focal length and principal point by 0.75.
+
 #### Beware when reading the video
 
-This is about `*-recording.avi`. Most recordings do not start with a key frame. FFmpeg, and software
-that uses it such as OpenCV, then skips the frames up to and including the first key frame (2 to 15 frames).
+This is about `*-recording.avi`. Most recordings, also older ones, do not start with a key frame. FFmpeg, and software
+that uses it such as OpenCV, then skips the frames up to and including the first key frame (2 to 18 frames).
 Nothing is skipped if the recording does start with a key frame (`sync["firstKeyFrame"]` is 0). The times
 of the frames that you do get are correct, but counting them gives a number that is too low.
 
@@ -424,15 +491,16 @@ number 0, whichever frame of the recording it is. Use the time of the frame inst
 
 ```python
 ok, image = video.read()
-frame = round(video.get(cv2.CAP_PROP_POS_MSEC) / 1000 * 24)     # same numbering as sync["frame"]
+frame = round(video.get(cv2.CAP_PROP_POS_MSEC) / 1000 * sync["frameRate"])  # same numbering as sync["frame"]
 ```
 
 Seeking in OpenCV has the same problem, both by frame number and by time: you end up as many frames too
 late as were skipped at the start. To get a given frame, seek to frame number
 `frame - (sync["firstKeyFrame"] + 1)` (or just `frame` if `firstKeyFrame` is 0). This does not work for
 about the first two seconds of the video, where you get one of its first frames instead. Read from the
-start to get those. In either case, use the time as above to check which frame you got. (Tested with OpenCV 5.1. For
-one recording, five versions from 4.5.4 to 4.10 were also checked, and gave the same counts and times.)
+start to get those. In either case, use the time as above to check which frame you got. (Tested with
+OpenCV 5.1. For one recording, five versions from 4.5.4 to 4.10 were also checked, and gave the same
+counts and times.)
 
 All this can be avoided by copying the video to a new file without the packets before the first key frame
 (for instance with PyAV; no transcoding is needed). OpenCV then returns all frames in that file, starting with

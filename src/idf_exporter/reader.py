@@ -4,13 +4,13 @@ encrypted files of SMI's Eye Tracking Glasses (ETG).
     from idf_exporter import read_idf
     recording = read_idf("file.idf")
 
-For ETG recordings, there are also functions to read the .rmf files that go with
-the videos, to export the encrypted files to text, and to express the time of gaze
-samples in time of the scene video:
+For ETG recordings, there are also functions to read the .rmf or .timestamp.xml files
+that go with the videos, to export the encrypted files to text, and to express the
+time of gaze samples in time of the scene video:
 
-    read_rmf("1-1-recording.avi.rmf")
+    read_timestamps("1-1-recording.avi")
     export_rmf("1-1-recording.avi.rmf", "1-1-recording.avi.rmf.txt")
-    sync_to_video(read_idf("1-1-recording.idf"), read_rmf("1-1-recording.avi.rmf"))
+    sync_to_video(read_idf("1-1-recording.idf"), read_timestamps("1-1-recording.avi"))
     export_synced("1-1-recording.idf", "1-1-synced.tsv")
 
 or from the command line:
@@ -76,7 +76,8 @@ from typing import Any
 
 import numpy as np
 
-__all__ = ["IDFError", "export_rmf", "export_synced", "read_idf", "read_rmf", "sync_to_video"]
+__all__ = ["IDFError", "export_rmf", "export_synced", "read_idf", "read_rmf", "read_timestamp_xml",
+           "read_timestamps", "sync_to_video"]
 
 _SUPPORTED_VERSIONS = (7, 8, 9)
 _UNITS = ("px", "mm", "px^2", "mm^2", "deg")
@@ -106,6 +107,27 @@ _ETG_EYE_COLUMNS = {
     "valid": ("valid",),
 }
 _ETG_FRAME_COLUMNS = {"frame": "Frame", "eyeFrame": "EyeFrame", "sceneFrame": "GrabSceneIndex"}
+# number of frames to add when SMI's software did not correct for the delay of the scene camera
+_DEFAULT_DELAY = 2
+# these are never really all 0. A 0 means missing in these, even if the eye is marked as valid
+_ETG_ZERO_IS_MISSING = ("rawPup", "pupDiam", "pupRadius", "gaze")
+
+# names in .timestamp.xml files: name for the same in .rmf files
+_XML_COLUMNS = {
+    "GrabIndex": "GrabFrameIndex",
+    "KeyFrame": "IsKeyFrame",
+    "AssociatedGrabSceneIndex": "AssociatedSceneGrabFrameIndex",
+    "AudioFrameIndex": "DaVinciAudioFrameIndex",
+    "VideoFrameIndex": "AssociatedSceneGrabFrameIndex",
+}
+_XML_HEADER = {
+    "VersionString": "Server VersionString",
+    "codec": "CodecName",
+    "FrameWidth": "Frame Width",
+    "FrameHeight": "Frame Height",
+    "DesiredFramerate": "Desired Codec Framerate",
+    "CodecBitrate": "Bitrate",
+}
 
 
 class IDFError(ValueError):
@@ -476,9 +498,11 @@ def _parse_etg(text: str, complete: bool = True) -> dict[str, Any]:
 
     used = {"Time", "Type", "Trial"}
 
-    def get(names: tuple[str, ...], dtype: type = float) -> np.ndarray:
+    def get(names: tuple[str, ...], dtype: type = float, zero_is_missing: bool = False) -> np.ndarray:
         used.update(names)
         out = np.column_stack([np.array(values[c], dtype) for c in names])
+        if zero_is_missing:
+            out[(out == 0).all(1)] = np.nan
         return out if len(names) > 1 else out[:, 0]
 
     samples: dict[str, Any] = {"timestamp": np.array(values["Time"], np.uint64),
@@ -487,11 +511,12 @@ def _parse_etg(text: str, complete: bool = True) -> dict[str, Any]:
         for field, names in _ETG_EYE_COLUMNS.items():
             names = tuple(f"{eye} {c}" for c in names)
             if all(c in values for c in names):
-                samples.setdefault(eye, {})[field] = get(names)
+                samples.setdefault(eye, {})[field] = get(
+                    names, zero_is_missing=field in _ETG_ZERO_IS_MISSING)
         if eye in samples and "valid" in samples[eye]:
             samples[eye]["valid"] = samples[eye]["valid"] == 1
     if "B POR X [px]" in values:
-        samples["B"] = {"gaze": get(("B POR X [px]", "B POR Y [px]"))}
+        samples["B"] = {"gaze": get(("B POR X [px]", "B POR Y [px]"), zero_is_missing=True)}
     for field, name in _ETG_FRAME_COLUMNS.items():
         if name in values:
             samples[field] = get((name,), np.int64)
@@ -510,6 +535,37 @@ def _parse_etg(text: str, complete: bool = True) -> dict[str, Any]:
     return rec
 
 
+def _header_value(value: str) -> int | float | str:
+    value = value.strip('"')
+    for kind in (int, float):
+        try:
+            return kind(value)
+        except ValueError:
+            pass
+    return value
+
+
+def read_timestamps(filename: str | PathLike[str]) -> dict[str, Any] | None:
+    """Read the time of each frame in a video (or of each chunk in a sound file).
+
+    filename: the video or sound file, e.g. 1-1-recording.avi. The .rmf or (from older
+              software) .timestamp.xml file that goes with it is read. Can also be that
+              file itself
+
+    Returns the same as read_rmf, or None if the video has no such file.
+    """
+    file = Path(filename)
+    readers = {".rmf": read_rmf, ".timestamp.xml": read_timestamp_xml}
+    for ext, reader in readers.items():
+        if file.name.endswith(ext):
+            return reader(file)
+    for ext, reader in readers.items():
+        timestamp_file = file.with_name(file.name + ext)
+        if timestamp_file.is_file():
+            return reader(timestamp_file)
+    return None
+
+
 def read_rmf(filename: str | PathLike[str]) -> dict[str, Any]:
     """Read an .rmf file, which has the time of each frame in the video it belongs to.
 
@@ -523,31 +579,59 @@ def read_rmf(filename: str | PathLike[str]) -> dict[str, Any]:
     for line in header_lines:
         key, sep, value = line.partition("=")
         if sep:
-            value = value.strip('"')
-            for kind in (int, float):
-                try:
-                    value = kind(value)
-                    break
-                except ValueError:
-                    pass
-            header.setdefault(key, value)
+            header.setdefault(key, _header_value(value))
     if "Column Format" not in header:
         raise IDFError("Not an .rmf file, or corrupt header: no column names")
     # one column is given as IsKeyFrame={yES,nO,uNKNOWN)
     columns = [c.partition("=")[0] for c in header["Column Format"].split("\t")]
-    rows = [line.split("\t") for line in lines]
+    return _timestamp_columns(header, columns, [line.split("\t") for line in lines])
+
+
+def read_timestamp_xml(filename: str | PathLike[str]) -> dict[str, Any]:
+    """Read a .timestamp.xml file, which older software makes instead of an .rmf file.
+
+    Returns the same as read_rmf, with the names used there.
+    """
+    _, lines = _split_text(*_decrypt(Path(filename).read_bytes()))
+    header: dict[str, Any] = {}
+    columns: list[str] = []
+    rows = []
+    for line in lines:
+        # not valid XML, as most values are not in quotes
+        fields = re.findall(r'(\w+)=("[^"]*"|[^\s"]+)', line)
+        if line.lstrip().startswith("<Frame "):
+            if not rows:
+                columns = [name for name, _ in fields]
+            rows.append([value for _, value in fields])
+        elif not line.startswith("<?xml"):
+            for name, value in fields:
+                header.setdefault(_XML_HEADER.get(name, name), _header_value(value))
+    if "FileName" not in header:
+        raise IDFError("Not a .timestamp.xml file, or corrupt header: no name of the video")
+    out = _timestamp_columns(header, [_XML_COLUMNS.get(name, name) for name in columns], rows)
+    # number of the row, not in .rmf files
+    is_video = out.pop("AviIndex", None) is not None
+    out.pop("InFileIndex", None)
+    # like in .rmf files, only for the scene video. It is unknown for the eye videos
+    if not is_video or (rows and rows[0][columns.index("KeyFrame")] == "unknown"):
+        out.pop("IsKeyFrame", None)
+    return out
+
+
+def _timestamp_columns(header: dict[str, Any], columns: list[str], rows: list[list[str]]) -> dict[str, Any]:
     if any(len(row) != len(columns) for row in rows):
         raise IDFError("Corrupt file: number of values in a row does not match number of columns")
     out: dict[str, Any] = {"header": header}
     for name, col in zip(columns, zip(*rows) if rows else [()] * len(columns)):
-        out[name] = np.array(col) == "y" if name == "IsKeyFrame" else np.array(col, np.int64)
+        out[name] = np.isin(col, ("y", "yes")) if name == "IsKeyFrame" else np.array(col, np.int64)
     return out
 
 
 def export_rmf(filename: str | PathLike[str], outfile: str | PathLike[str], overwrite: bool = False) -> None:
-    """Write contents of an .rmf file as text. Also works for .idf files of the glasses.
+    """Write contents of an .rmf file as text.
 
-    The text is as SMI stored it: header lines starting with ##, then tab-separated
+    Also works for .timestamp.xml files, and .idf files of the glasses. The text is as
+    SMI stored it. For .rmf and .idf: header lines starting with ##, then tab-separated
     values.
     """
     text, _ = _decrypt(Path(filename).read_bytes())
@@ -609,14 +693,96 @@ def _frame_clock(time: np.ndarray, frame: np.ndarray,
     return time[0] + start + period * (frame + lost), period, lost - lost[0]
 
 
-def sync_to_video(recording: dict[str, Any], scene: dict[str, Any],
+def _interp(x: np.ndarray, xp: np.ndarray, fp: np.ndarray, slope: float) -> np.ndarray:
+    """Linear interpolation, that continues with the given slope outside the data."""
+    y = np.interp(x, xp, fp)
+    y = np.where(x < xp[0], fp[0] + (x - xp[0]) * slope, y)
+    return np.where(x > xp[-1], fp[-1] + (x - xp[-1]) * slope, y)
+
+
+def _frames_from_samples(samples: dict[str, Any]) -> tuple[
+        np.ndarray, np.ndarray, float, np.ndarray, float, np.ndarray, int | None]:
+    """Get the same as _frames_from_scene, but from the gaze data only.
+
+    That is possible as a new frame arrived when the frame number that SMI gave to the
+    samples goes up. If SMI added frames (their number is not known then, so None), the
+    time of a frame is when the frame arrived that is that number of frames earlier.
+    """
+    time = samples["timestamp"] / 1e3
+    smi_frame = samples["frame"]
+    # Frame is 0 for the last frame before the video starts, if SMI added no frames. That
+    # is so in all such recordings seen. If SMI did add frames, it starts at 2, and is then
+    # mostly (not always) counted from the first frame of the video
+    smi_delay = None
+    if len(smi_frame) and smi_frame.min() == 0:
+        smi_delay = 0
+        smi_frame = smi_frame - 1
+    # a frame arrived between the first sample that has it and the sample before that
+    new = np.flatnonzero(np.diff(smi_frame) > 0) + 1
+    if len(new):
+        interval = np.diff(time)[new - 1]
+        new = new[interval < 1.5 * np.median(interval)]
+    if len(new) < 2:
+        raise ValueError("Too few samples to determine the timing of the scene video")
+    arrived = (time[new] + time[new - 1]) / 2
+    measured = 1000 / np.polyfit(smi_frame[new], arrived, 1)[0]
+    fps = min((24., 30.), key=lambda x: abs(x - measured))
+    if abs(measured / fps - 1) > .05:
+        raise ValueError(f"Cannot determine frame rate of the scene video: is {measured:.2f} Hz according "
+                         "to the gaze samples, but should be 24 or 30 Hz")
+    known = smi_frame[new]
+    known_clock, period, known_lost = _frame_clock(arrived, known, 1000 / fps)
+    # also get times for frames without samples
+    number = np.arange(smi_frame.max() + 1)
+    clock = _interp(number, known, known_clock, period)
+    lost = known_lost[np.maximum(np.searchsorted(known, number, side="right") - 1, 0)]
+    return number, clock, period, lost, fps, smi_frame, smi_delay
+
+
+def _frames_from_scene(samples: dict[str, Any], scene: dict[str, Any]) -> tuple[
+        np.ndarray, np.ndarray, float, np.ndarray, float, np.ndarray, int | None]:
+    """Get timing of scene frames from when they arrived, and SMI's frame for each sample.
+
+    Returns number of each frame, its time, period and lost frames (see _frame_clock),
+    frame rate of the video, the frame SMI linked each sample to (from 0, -1 if not in
+    the video), and number of frames that SMI added to the last frame that had arrived.
+    """
+    if "IsKeyFrame" not in scene:
+        raise ValueError("Not the .rmf or .timestamp.xml file of a scene video")
+    grab = scene["GrabFrameIndex"]
+    n_frame = len(grab)
+    if n_frame < 2:
+        raise ValueError("Scene video has fewer than two frames")
+    if np.any(np.diff(grab) < 1):
+        raise ValueError("Corrupt file with frame times: scene frame numbers do not increase")
+    fps = float(scene["header"]["Desired Codec Framerate"])
+    arrived = scene["GrabTimestampNanosec"] / 1e6
+    clock, period, lost = _frame_clock(arrived, grab, 1000 / fps)
+
+    time = samples["timestamp"] / 1e3
+    # look frames up by number, as numbers may be missing from the video
+    smi_number = samples["sceneFrame"]
+    smi_frame = np.minimum(np.searchsorted(grab, smi_number), n_frame - 1)
+    smi_frame = np.where(grab[smi_frame] == smi_number, smi_frame, -1)
+
+    during = (time >= arrived[0]) & (time <= arrived[-1])
+    last = np.searchsorted(arrived, time[during], side="right") - 1
+    smi_delay = int(np.median(smi_number[during] - grab[last])) if during.any() else None
+    return grab, clock, period, lost, fps, smi_frame, smi_delay
+
+
+def sync_to_video(recording: dict[str, Any], scene: dict[str, Any] | None = None,
                   latency: float | None = None) -> dict[str, Any]:
     """Express time of the gaze samples in time of the scene video as recorded.
 
     recording: output of read_idf for <name>-recording.idf
-    scene:     output of read_rmf for <name>-recording.avi.rmf
+    scene:     output of read_timestamps for <name>-recording.avi. If None, frame
+               numbers in the .idf file are used instead. The result is then equally
+               precise, but may be one frame off as a whole
     latency:   how much later (ms) a scene frame is timestamped than a gaze sample of
-               the same moment. Default: that which SMI uses, on average
+               the same moment. Default: that which SMI uses, on average. SMI's older
+               software does not correct for the delay of the scene camera, then two
+               frames are added
 
     Returns a dict with, for each sample:
         videoTime   time in the video (s). At this time, the video shows the frame that
@@ -633,40 +799,43 @@ def sync_to_video(recording: dict[str, Any], scene: dict[str, Any],
     and
         latency         as used (ms)
         smiDelay        number of frames SMI's software added to the last frame that had
-                        arrived to get smiFrame. Normally 2 or 3, None if unknown
+                        arrived to get smiFrame. 2 or 3, or 0 for older software. None
+                        if unknown
         framePeriod     time between frames when recording (ms)
         frameRate       of the video file (Hz)
-        frameClock      time for each frame, with jitter removed (ms)
+        frameClock      time for each frame, with jitter removed (ms). If smiDelay is
+                        None, these and latency are too low by that unknown delay. The
+                        difference between the two is correct
         lostBefore      frames that come directly after one or more lost frames
-        firstKeyFrame   video players cannot show frames before this one
+        firstKeyFrame   video players cannot show frames before this one. None if scene
+                        is None
 
     Frames are those in the file. If the first frame is not a key frame, some software,
     such as OpenCV, does not return the frames up to and including the first key frame.
     Then don't count frames but use their time.
+
+    If scene is None, the length of the video is not known. Samples from after its end
+    may then have a frame that is not in the video.
     """
-    if "sceneFrame" not in recording["samples"]:
+    samples = recording["samples"]
+    if ("frame" if scene is None else "sceneFrame") not in samples:
         raise ValueError("Recording has no scene frame numbers, is it from the Eye Tracking Glasses?")
-    if "IsKeyFrame" not in scene:
-        raise ValueError("Not the .rmf file of a scene video")
-    grab = scene["GrabFrameIndex"]
-    n_frame = len(grab)
-    if n_frame < 2:
-        raise ValueError("Scene video has fewer than two frames")
-    if np.any(np.diff(grab) < 1):
-        raise ValueError("Corrupt .rmf file: scene frame numbers do not increase")
-    fps = float(scene["header"]["Desired Codec Framerate"])
-    arrived = scene["GrabTimestampNanosec"] / 1e6
-    clock, period, lost = _frame_clock(arrived, grab, 1000 / fps)
+    if scene is None:
+        warnings.warn("There is no file with the times of the scene video's frames. Using the frame numbers "
+                      "in the gaze data instead. Gaze may be matched to video that is one frame too early or "
+                      "late, as SMI's software does not always count from the first frame", stacklevel=2)
+        frames = _frames_from_samples(samples)
+        first_key_frame = None
+    else:
+        frames = _frames_from_scene(samples, scene)
+        first_key_frame = int(scene["IsKeyFrame"].argmax()) if scene["IsKeyFrame"].any() else 0
+    number, clock, period, lost, fps, smi_frame, smi_delay = frames
+    n_frame = len(number)
 
-    time = recording["samples"]["timestamp"] / 1e3
-    # look frames up by number, as numbers may be missing from the video
-    smi_number = recording["samples"]["sceneFrame"]
-    smi_frame = np.minimum(np.searchsorted(grab, smi_number), n_frame - 1)
-    smi_frame = np.where(grab[smi_frame] == smi_number, smi_frame, -1)
-
-    during = (time >= arrived[0]) & (time <= arrived[-1])
-    last = np.searchsorted(arrived, time[during], side="right") - 1
-    smi_delay = int(np.median(smi_number[during] - grab[last])) if during.any() else None
+    time = samples["timestamp"] / 1e3
+    if scene is None and latency is not None and smi_delay is None:
+        raise ValueError("Cannot use latency without a file with the times of the scene video's frames, "
+                         "as it is not known what delay SMI's software already corrected for")
     if latency is None:
         ok = smi_frame >= 0
         if not ok.any():
@@ -674,16 +843,16 @@ def sync_to_video(recording: dict[str, Any], scene: dict[str, Any],
                              "from the same recording?")
         latency = float(np.mean(clock[smi_frame[ok]] - time[ok]))
         if smi_delay is not None and smi_delay < 1:
-            warnings.warn("SMI's software did not correct for the delay of the scene camera in this "
-                          "recording, as it does in direct gaze mode. Gaze is thus likely matched to "
-                          "video that is 2 to 3 frames too early. Provide latency to correct this",
-                          stacklevel=2)
+            latency += (_DEFAULT_DELAY - smi_delay) * period
+            warnings.warn("SMI's software did not correct for the delay of the scene camera in this recording, "
+                          "as is the case for older versions and in direct gaze mode. This is now corrected by "
+                          f"adding {_DEFAULT_DELAY} frames, as later versions do for similar cameras. This may "
+                          "not be the exact delay, so gaze may still be matched to video that is a frame (or "
+                          "more) too early or late. Provide latency to use another delay", stacklevel=2)
 
     # position in the video, in frames. Whole numbers are when a frame was taken
     t = time + latency
-    pos = np.interp(t, clock, np.arange(n_frame))
-    pos = np.where(t < clock[0], (t - clock[0]) / period, pos)
-    pos = np.where(t > clock[-1], n_frame - 1 + (t - clock[-1]) / period, pos)
+    pos = _interp(t, clock, np.arange(n_frame), 1 / period)
     # a frame is shown from its own time until that of the next. Shift by half a frame so
     # that it is shown for the samples closest to it, instead of for those after it
     frame = np.floor(pos + .5).astype(int)
@@ -699,8 +868,8 @@ def sync_to_video(recording: dict[str, Any], scene: dict[str, Any],
         "framePeriod": period,
         "frameRate": fps,
         "frameClock": clock,
-        "lostBefore": np.flatnonzero(np.diff(lost + grab) > 1) + 1,
-        "firstKeyFrame": int(scene["IsKeyFrame"].argmax()) if scene["IsKeyFrame"].any() else 0,
+        "lostBefore": np.flatnonzero(np.diff(lost + number) > 1) + 1,
+        "firstKeyFrame": first_key_frame,
     }
 
 
@@ -710,11 +879,12 @@ def export_synced(idf_file: str | PathLike[str], outfile: str | PathLike[str],
     """Write gaze data with time in the scene video to a tab-separated text file.
 
     See sync_to_video for the first columns and for what is returned. Pupil diameter is
-    in mm. By default, the .rmf file is the one that goes with the .idf file.
+    in mm. By default, the .rmf or .timestamp.xml file is the one that goes with the .idf
+    file. If there is none, the frame numbers in the .idf file are used.
     """
     idf_file = Path(idf_file)
     recording = read_idf(idf_file)
-    sync = sync_to_video(recording, read_rmf(rmf_file or idf_file.with_suffix(".avi.rmf")), latency)
+    sync = sync_to_video(recording, read_timestamps(rmf_file or idf_file.with_suffix(".avi")), latency)
     samples = recording["samples"]
 
     cols = [("timestamp_us", samples["timestamp"], "%d"), ("video_time_s", sync["videoTime"], "%.6f"),
@@ -740,7 +910,7 @@ def export_synced(idf_file: str | PathLike[str], outfile: str | PathLike[str],
 def main() -> None:
     parser = argparse.ArgumentParser(prog="idf-exporter", description="Export files from SMI's Eye Tracking Glasses.")
     sub = parser.add_subparsers(dest="action", required=True)
-    for action, text in (("text", "write contents of .rmf and .idf files as text"),
+    for action, text in (("text", "write contents of .rmf, .timestamp.xml and .idf files as text"),
                          ("sync", "write gaze data in .idf files with time in the scene video")):
         p = sub.add_parser(action, help=text, description=text)
         p.add_argument("files", nargs="+", type=Path)
@@ -765,8 +935,9 @@ def main() -> None:
             else:
                 out = args.outdir / f"{file.stem}.synced.tsv"
                 sync = export_synced(file, out, latency=args.latency, overwrite=args.overwrite)
-                info = (f" (latency {sync['latency']:.1f} ms, SMI's delay {sync['smiDelay']} frames, frame period {sync['framePeriod']:.4f} ms, "
-                        f"frames lost at {len(sync['lostBefore'])} places)")
+                delay = "unknown" if sync["smiDelay"] is None else f"{sync['smiDelay']} frames"
+                info = (f" (latency {sync['latency']:.1f} ms, SMI's delay {delay}, "
+                        f"frame period {sync['framePeriod']:.4f} ms, frames lost at {len(sync['lostBefore'])} places)")
         except (OSError, ValueError, ImportError) as err:
             sys.exit(f"error: {file}: {err}")
         print(f"{file} -> {out}{info}")
