@@ -163,6 +163,60 @@ class TestRead(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             ri.read_timestamps(self.dir / "b.avi.rmf")
 
+    def test_export(self):
+        # text should be exactly that in the file
+        time = [10**9, 2 * 10**9]
+        files = {"a.avi.rmf": make_rmf(time), "b.avi.timestamp.xml": make_timestamp_xml(time),
+                 "a.idf": make_idf([10**6, 10**6 + 16637], [102, 102], True)}
+        files = {self.write(name, text): text for name, text in files.items()}
+        rmf, xml, idf = files
+        out = rmf.with_name("out.txt")
+        for func, file, source in ((ri.export_rmf, rmf, rmf), (ri.export_timestamp_xml, xml, xml),
+                                   (ri.export_idf, idf, idf), (ri.export_timestamps, rmf, rmf),
+                                   (ri.export_timestamps, xml, xml),
+                                   (ri.export_timestamps, rmf.with_name("a.avi"), rmf),
+                                   (ri.export_timestamps, rmf.with_name("b.avi"), xml)):
+            func(file, out, overwrite=True)
+            self.assertEqual(out.read_bytes(), files[source].encode("latin-1"))
+            with self.assertRaises(FileExistsError):
+                func(file, out)
+        with self.assertRaisesRegex(FileNotFoundError, "c.avi"):
+            ri.export_timestamps(rmf.with_name("c.avi"), out, overwrite=True)
+
+    def test_scene_camera(self):
+        text = "\n".join("## " + line for line in (
+            "[MiiSimulation]", "SceneCamWidth:\t1280", "SceneCamHeight:\t960", "SceneCamFOV:\t60",
+            "SceneCamPos:\t0\t10.5\t12.5", "SceneCamOrX:\t10", "SceneCamOrY:\t0", "SceneCamOrZ:\t0",
+            "SceneCamSensorOffsetX:\t-8", "SceneCamSensorOffsetY:\t4", "SceneCamRadialDistortion:\t.1\t.2\t.3",
+            "SceneCamTangentialDistortion:\t.4\t.5", "DeviceSerialNumber:\tETG-1", "", "[Other]", "a:\t1"))
+        file = self.dir / "codec1.bin"
+        file.write_text(text)
+        cam = ri.read_scene_camera(file)
+        self.assertEqual(cam["serialNumber"], "ETG-1")
+        self.assertEqual(cam["resolution"].tolist(), [1280, 960])
+        self.assertEqual(cam["distCoeff"].tolist(), [.1, .2, .4, .5, .3])
+        f = 640 / np.tan(np.radians(30))
+        np.testing.assert_allclose(cam["cameraMatrix"], [[f, 0, 632], [0, f, 484], [0, 0, 1]])
+        # a point straight in front of the camera, that looks 10 deg down, and one to its right and one below it.
+        # The glasses have x to the left and y up
+        angle = np.radians(10)
+        forward, down = np.array([0, -np.sin(angle), np.cos(angle)]), np.array([0, -np.cos(angle), -np.sin(angle)])
+        points = np.array([0, 10.5, 12.5]) + 100 * np.array([forward, forward + [-1, 0, 0], forward + down])
+        np.testing.assert_allclose(points @ cam["rotation"].T + cam["position"],
+                                   [[0, 0, 100], [100, 0, 100], [0, 100, 100]], atol=1e-9)
+
+        # smaller video
+        with self.assertWarnsRegex(UserWarning, "960x720.*1280x960.*scaled"):
+            small = ri.read_scene_camera(file, (960, 720))
+        np.testing.assert_allclose(small["cameraMatrix"], cam["cameraMatrix"] * [[.75], [.75], [1]])
+        for name in ("rotation", "position", "distCoeff", "FOV"):
+            np.testing.assert_array_equal(small[name], cam[name])
+        with self.assertRaisesRegex(ValueError, "aspect ratio"):
+            ri.read_scene_camera(file, (1280, 720))
+        file.write_text(text.replace("SceneCamFOV", "x"))
+        with self.assertRaisesRegex(ri.IDFError, "SceneCamFOV"):
+            ri.read_scene_camera(file)
+
     def test_zero_is_missing(self):
         text = make_idf([10**6, 10**6 + 1, 10**6 + 2], [102, 102, 103])
         # pupil not found, although the eye is valid
@@ -194,11 +248,11 @@ class TestRead(unittest.TestCase):
         with self.assertRaises(ri.IDFError):
             ri.read_rmf(file)
 
-    def test_export_synced(self):
+    def test_export_synced_gaze(self):
         _, arrive, sample, smi = simulate(300)
         idf = self.write("1-1-recording.idf", make_idf(np.round(sample * 1e3).astype(int), smi + 100))
         self.write("1-1-recording.avi.rmf", make_rmf(np.round(arrive * 1e6).astype(int)))
-        sync = ri.export_synced(idf, self.dir / "o.tsv")
+        sync = ri.export_synced_gaze(idf, self.dir / "o.tsv")
         lines = (self.dir / "o.tsv").read_text().splitlines()
         self.assertEqual(len(lines), len(sample) + 1)
         first = dict(zip(lines[0].split("\t"), lines[1].split("\t")))
@@ -210,13 +264,13 @@ class TestRead(unittest.TestCase):
         # same with the other kind of file
         (self.dir / "1-1-recording.avi.rmf").unlink()
         self.write("1-1-recording.avi.timestamp.xml", make_timestamp_xml(np.round(arrive * 1e6).astype(int)))
-        ri.export_synced(idf, self.dir / "o2.tsv")
+        ri.export_synced_gaze(idf, self.dir / "o2.tsv")
         self.assertEqual((self.dir / "o2.tsv").read_text(), (self.dir / "o.tsv").read_text())
 
         # and without
         (self.dir / "1-1-recording.avi.timestamp.xml").unlink()
         with self.assertWarnsRegex(UserWarning, "no file with the times"):
-            out = ri.export_synced(idf, self.dir / "o3.tsv")
+            out = ri.export_synced_gaze(idf, self.dir / "o3.tsv")
         self.assertIsNone(out["firstKeyFrame"])
         self.assertLess(np.abs(out["framePos"] - sync["framePos"]).max(), .15)
 
@@ -228,7 +282,7 @@ class TestSync(unittest.TestCase):
                  "GrabTimestampNanosec": np.round(arrive * 1e6).astype(np.int64),
                  "IsKeyFrame": np.arange(len(arrive)) % 15 == 8}
         scene.update({k: scene[k][keep] for k in ("GrabFrameIndex", "GrabTimestampNanosec", "IsKeyFrame")})
-        return ri.sync_to_video(rec, scene, **kwargs)
+        return ri.sync_gaze_to_video(rec, scene, **kwargs)
 
     def test_clock(self):
         for lost_at in ((), (700,), (400, 410, 1500, 2500)):
@@ -318,7 +372,7 @@ class TestSync(unittest.TestCase):
                     full = self.sync(arrive, sample, smi)
                     n_warn = len(caught)
                     samples = {"timestamp": np.round(sample * 1e3).astype(np.uint64), "frame": smi + (delay == 0)}
-                    out = ri.sync_to_video({"samples": samples})
+                    out = ri.sync_gaze_to_video({"samples": samples})
                     messages = [str(w.message) for w in caught[n_warn:]]
                     self.assertRegex(messages[0], "one frame too early or late")
                     self.assertEqual(len(messages), 2 if delay == 0 else 1)
@@ -328,10 +382,10 @@ class TestSync(unittest.TestCase):
                     error = np.abs(out["framePos"] - full["framePos"])
                     self.assertLess(np.percentile(error, 95), .05)
                     if delay == 0:
-                        self.assertAlmostEqual(ri.sync_to_video({"samples": samples}, latency=50)["latency"], 50)
+                        self.assertAlmostEqual(ri.sync_gaze_to_video({"samples": samples}, latency=50)["latency"], 50)
                     else:
                         with self.assertRaisesRegex(ValueError, "Cannot use latency"):
-                            ri.sync_to_video({"samples": samples}, latency=50)
+                            ri.sync_gaze_to_video({"samples": samples}, latency=50)
 
     def test_without_scene_file_frame_rate(self):
         with warnings.catch_warnings():
@@ -341,19 +395,19 @@ class TestSync(unittest.TestCase):
                 samples = {"timestamp": np.round(time * 1e3).astype(np.uint64), "frame": (time // period).astype(int)}
                 if fps is None:
                     with self.assertRaisesRegex(ValueError, "20.00 Hz"):
-                        ri.sync_to_video({"samples": samples})
+                        ri.sync_gaze_to_video({"samples": samples})
                 else:
-                    self.assertEqual(ri.sync_to_video({"samples": samples})["frameRate"], fps)
+                    self.assertEqual(ri.sync_gaze_to_video({"samples": samples})["frameRate"], fps)
         with self.assertRaisesRegex(ValueError, "Too few"), warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            ri.sync_to_video({"samples": {"timestamp": np.array([1, 2], np.uint64), "frame": np.array([2, 2])}})
+            ri.sync_gaze_to_video({"samples": {"timestamp": np.array([1, 2], np.uint64), "frame": np.array([2, 2])}})
 
     def test_wrong_files(self):
         _, arrive, sample, smi = simulate(500)
         with self.assertRaisesRegex(ValueError, "same recording"):
             self.sync(arrive, sample, smi + 10000)
         with self.assertRaisesRegex(ValueError, "scene video"):
-            ri.sync_to_video({"samples": {"sceneFrame": smi}}, {"header": {}})
+            ri.sync_gaze_to_video({"samples": {"sceneFrame": smi}}, {"header": {}})
 
 
 if __name__ == "__main__":

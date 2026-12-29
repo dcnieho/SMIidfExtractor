@@ -3,15 +3,17 @@ encrypted files of SMI's Eye Tracking Glasses (ETG).
 
     from idf_exporter import read_idf
     recording = read_idf("file.idf")
+    export_idf("file.idf", "file.txt")      # to text, like SMI's IDF Converter
 
 For ETG recordings, there are also functions to read the .rmf or .timestamp.xml files
-that go with the videos, to export the encrypted files to text, and to express the
-time of gaze samples in time of the scene video:
+that go with the videos or export these to text, to get the calibration of the scene
+camera, and to express the time of gaze samples in time of the scene video:
 
     read_timestamps("1-1-recording.avi")
-    export_rmf("1-1-recording.avi.rmf", "1-1-recording.avi.rmf.txt")
-    sync_to_video(read_idf("1-1-recording.idf"), read_timestamps("1-1-recording.avi"))
-    export_synced("1-1-recording.idf", "1-1-synced.tsv")
+    export_timestamps("1-1-recording.avi", "1-1-recording.avi.txt")
+    read_scene_camera("codec1.bin")
+    sync_gaze_to_video(read_idf("1-1-recording.idf"), read_timestamps("1-1-recording.avi"))
+    export_synced_gaze("1-1-recording.idf", "1-1-synced.tsv")
 
 or from the command line:
 
@@ -64,26 +66,35 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import configparser
 import re
 import struct
 import sys
 import warnings
 import zlib
+from collections.abc import Iterator
 from datetime import datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from importlib.metadata import PackageNotFoundError, version as package_version
+from itertools import islice
 from os import PathLike
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-__all__ = ["IDFError", "export_rmf", "export_synced", "read_idf", "read_rmf", "read_timestamp_xml",
-           "read_timestamps", "sync_to_video"]
+__all__ = ["IDFError", "export_idf", "export_rmf", "export_synced_gaze", "export_timestamp_xml",
+           "export_timestamps", "read_idf", "read_rmf", "read_scene_camera", "read_timestamp_xml",
+           "read_timestamps", "sync_gaze_to_video"]
 
 _SUPPORTED_VERSIONS = (7, 8, 9)
 _UNITS = ("px", "mm", "px^2", "mm^2", "deg")
 _UNIT_NAMES = ("eyeX", "eyeY", "diameterX", "diameterY",
                "gazeX", "gazeY", "headPosition", "headOrientation")
 _SEPARATORS = ("unknown", "trial", "message")
+# what these are called in text exports of the IDF Converter
+_EXPORT_UNITS = {"px^2": "px\u00b2", "mm^2": "mm\u00b2", "deg": "\u00b0"}
+_EXPORT_SEPARATORS = {"unknown": "Unknown", "trial": "Trial", "message": "Msg"}
 
 
 # ETG files: this header, then Base64(Blowfish-CBC(gzip(text))). The key and IV are
@@ -411,6 +422,178 @@ def _read_records(data: bytes, pos: int, version: int, columns: list[str]) -> di
     return {"msgs": msgs, "samples": samples, "subject": subject, "description": description}
 
 
+def export_idf(filename: str | PathLike[str], outfile: str | PathLike[str], overwrite: bool = False,
+               decimals: int = 4) -> None:
+    """Write contents of an IDF file as text.
+
+    For iView X files, the text is like that made by SMI's IDF Converter (with all
+    columns switched on, and triggers as decimal numbers), see readme.md for the
+    differences. decimals is the number of decimals to use.
+
+    For files of the glasses, the text is as SMI stored it in the file.
+    """
+    data = Path(filename).read_bytes()
+    if data.startswith(_ETG_HEADER):
+        _export_encrypted(filename, outfile, overwrite)
+    else:
+        _export_iview_x(_parse(data), filename, outfile, overwrite, decimals)
+
+
+def _export_iview_x(rec: dict[str, Any], filename: str | PathLike[str], outfile: str | PathLike[str],
+                    overwrite: bool, decimals: int) -> None:
+    cols = _export_columns(rec, decimals)
+    row_format = "\t".join(fmt for _, _, fmt in cols) + "\r\n"
+    rows = (row_format % row for row in zip(*(values.tolist() for _, values, _ in cols)))
+    # messages come before the first sample that is not earlier. In the file they can be a few samples off
+    msgs = rec["msgs"]
+    msg_pos = np.searchsorted(np.maximum.accumulate(rec["samples"]["timestamp"]), msgs["timeStamp"])
+    msg_pos = np.maximum.accumulate(msg_pos).tolist()
+    with open(outfile, "w" if overwrite else "x", encoding="utf-8", newline="") as f:
+        f.writelines(f"## {line}\r\n" for line in _export_header(rec, filename))
+        f.write("\t".join(name for name, _, _ in cols) + "\r\n")
+        n_done = 0
+        for n, time, set_num, msg in zip(msg_pos, msgs["timeStamp"], msgs["setNum"], msgs["msg"]):
+            f.writelines(islice(rows, n - n_done))
+            f.write(f"{time}\tMSG\t{set_num}\t{msg}\r\n")
+            n_done = n
+        f.writelines(rows)
+
+
+def _export_header(rec: dict[str, Any], filename: str | PathLike[str]) -> Iterator[str]:
+    try:
+        version = package_version("idf_exporter")
+    except PackageNotFoundError:
+        version = ""
+    samples = rec["samples"]
+    yield "[iView]"
+    yield f"Converted from:\t{Path(filename).absolute()}"
+    yield f"Date:\t{rec['datetime']:%d.%m.%Y %H:%M:%S}"
+    yield f"Version:\tidf_exporter {version}".rstrip()
+    yield f"IDF Version:\t{rec['idfVersion']}"
+    yield f"Sample Rate:\t{rec['fs']}"
+    if "acquisition" in rec:
+        acq = rec["acquisition"]
+        yield f"Separator Type:\t{_EXPORT_SEPARATORS[acq['separatorType']]}"
+        yield f"Trial Count:\t{acq['trialCount']}"
+        yield f"Uses Plane File:\t{acq['needsPlaneFile']}"
+    yield f"Number of Samples:\t{len(samples['timestamp'])}"
+    yield "Reversed:\t" + ("\t".join(ax for ax, m in zip("xy", rec["mirrored"]) if m) or "none")
+    yield "[Run]"
+    yield f"Subject:\t{rec['subject'] or Path(filename).stem}"
+    yield f"Description:\t{rec['description']}"
+    yield "[Calibration]"
+    yield "Calibration Area:\t{}\t{}".format(*rec["scrPix"])
+    for i, (x, y) in enumerate(rec["calibration"].get("position", ())):
+        yield f"Calibration Point {i}:\tPosition({int(x)};{int(y)})"
+    yield "[Geometry]"
+    yield "Stimulus Dimension [mm]:\t{}\t{}".format(*rec["geom"]["scrSz"])
+    yield f"Head Distance [mm]:\t{rec['geom']['headDist']}"
+    if "acquisition" in rec:
+        yield "[Hardware Setup]"
+        yield f"System ID:\t{rec['computerName']}"
+        yield f"Operating System :\t{rec['osVersion']}"
+        yield f"iView X Version:\t{rec['iViewVersion']}"
+        yield "[Filter Settings]"
+        yield f"Heuristic:\t{acq['heuristicFilter']}"
+        yield f"Heuristic Stage:\t{acq['heuristicStage']}"
+        yield f"Bilateral:\t{acq['bilateralFilter']}"
+        yield f"Gaze Cursor Filter:\t{acq['gazeCursorFilter']}"
+        yield f"Saccade Length [px]:\t{acq['gazeCursorSaccadeLength']}"
+        yield f"Filter Depth [ms]:\t{acq['gazeCursorFilterDepth']}"
+    has_ball = any("eyePos" in samples.get(e, {}) for e in "LR")
+    kinds = [("LEFT", "L" in samples), ("RIGHT", "R" in samples), ("RAW, DIAMETER, CR, POR, QUALITY", True),
+             ("PLANE", has_ball), ("HEADPOSITION, HEADROTATION", "headPos" in samples),
+             ("EYEPOSITION, GAZEVECTOR", has_ball), ("TRIGGER", "trigger" in samples), ("MSG", True),
+             ("FRAMECOUNTER", "aux" in samples)]
+    yield "Format:\t" + ", ".join(name for name, present in kinds if present)
+    yield ""
+
+
+def _export_columns(rec: dict[str, Any], decimals: int) -> list[tuple[str, np.ndarray, str]]:
+    """Get name, values and format of all columns, in the order of SMI's IDF Converter."""
+    samples = rec["samples"]
+    unit = {name: _EXPORT_UNITS.get(u, u) for name, u in rec["units"].items()}
+    eyes = [e for e in "LR" if e in samples]
+    n_samp = len(samples["timestamp"])
+    cols = [("Time", samples["timestamp"], "%d"), ("Type", np.full(n_samp, "SMP"), "%s"),
+            ("Trial", samples["setNum"], "%d")]
+
+    def add(names: list[str], values: np.ndarray) -> None:
+        for name, v in zip(names, values.reshape(n_samp, len(names)).T):
+            if v.dtype.kind != "f":
+                cols.append((name, v, "%d" if v.dtype.kind in "iu" else "%s"))
+            elif np.isfinite(v).all():
+                cols.append((name, _round_like_smi(v, decimals), f"%.{decimals}f"))
+            else:
+                text = ["NaN" if np.isnan(x) else f"{x:.{decimals}f}".replace("inf", "\u221e")
+                        for x in _round_like_smi(v, decimals)]
+                cols.append((name, np.array(text, object), "%s"))
+
+    def pair(name: str, kind: str) -> list[str]:
+        return [f"{name} {ax} [{unit[kind + ax]}]" for ax in "XY"]
+
+    # the file always has room for the mapped diameter and validity, but iView X does not always fill them
+    has_mapped = (rec["idfVersion"] >= 9 and any(re.match("[LR]PupDX", c) for c in rec["columns"])
+                  and any(samples[e]["mappedDiam"].any() for e in eyes))
+    for e in eyes:
+        add(pair(f"{e} Raw", "eye"), samples[e]["rawPup"])
+    for e in eyes:
+        if rec["units"]["diameterY"] in ("px", "mm"):
+            names = pair(f"{e} Dia", "diameter")
+        else:
+            names = [f"{e} Dia [{unit['diameterX']}]", f"{e} Area [{unit['diameterY']}]"]
+        add(names, samples[e]["pupDiam"])
+        if has_mapped:
+            add([f"{e} Mapped Diameter [mm]"], samples[e]["mappedDiam"])
+    for e in eyes:
+        for field in samples[e]:
+            if field.startswith("rawCR"):
+                add(pair(f"{e} {field[3:]}", "eye"), samples[e][field])
+    for e in eyes:
+        add(pair(f"{e} POR", "gaze"), samples[e]["gaze"])
+    add(["Timing"], samples["quality"])
+    if has_mapped:
+        for e in eyes:
+            add([f"{e} Validity"], samples["validity"][:, "LR".index(e)])
+    if "pupConf" in samples:
+        add(["Pupil Confidence"], samples["pupConf"])
+    if "eyePos" in samples[eyes[0]]:
+        for e in eyes:
+            add([f"{e} Plane"], samples[e]["plane"])
+        if "headPos" in samples:
+            add([f"H POS {ax} [{unit['headPosition']}]" for ax in "XYZ"], samples["headPos"])
+            add([f"H ROT {ax} [{unit['headOrientation']}]" for ax in "XYZ"], samples["headOri"])
+        for field, name in (("eyePos", "EPOS"), ("gazeVec", "GVEC")):
+            for e in eyes:
+                add([f"{e} {name} {ax}" for ax in "XYZ"], samples[e][field])
+    if "trigger" in samples:
+        add(["Trigger"], samples["trigger"])
+    if "aux" in samples:
+        add(["Frame", "Aux1"][:samples["aux"].shape[1]], samples["aux"])
+    return cols
+
+
+def _round_like_smi(values: np.ndarray, decimals: int) -> np.ndarray:
+    """Make that formatting with this number of decimals gives the same as in .NET.
+
+    That rounds to 15 significant digits first, then rounds halves away from zero. So
+    1.005 is 1.01, instead of 1.00 as the nearest double is a bit lower. Also no -0.00.
+    """
+    out = values.copy()
+    scaled = np.abs(values) * 10. ** decimals
+    out[scaled < .5] = 0
+    with np.errstate(invalid="ignore"):
+        # only few values are (nearly) halfway, or have more than 15 digits
+        halfway = np.abs(scaled % 1 - .5) < 1e-9 + 1e-14 * scaled
+    step = Decimal(1).scaleb(-decimals)
+    for i in np.flatnonzero((halfway | (scaled > 1e14)) & np.isfinite(values)):
+        exact = Decimal(f"{values[i]:.14e}")
+        if exact.adjusted() < 15:
+            exact = exact.quantize(step, ROUND_HALF_UP)
+        out[i] = float(exact)
+    return out + 0.     # makes -0 into 0
+
+
 # ---------------------------------------------------------------------------
 # Eye Tracking Glasses, see readme.md
 # ---------------------------------------------------------------------------
@@ -554,16 +737,20 @@ def read_timestamps(filename: str | PathLike[str]) -> dict[str, Any] | None:
 
     Returns the same as read_rmf, or None if the video has no such file.
     """
+    file = _timestamp_file(filename)
+    if file is None:
+        return None
+    return read_rmf(file) if file.name.endswith(".rmf") else read_timestamp_xml(file)
+
+
+def _timestamp_file(filename: str | PathLike[str]) -> Path | None:
+    """Get the file with times that goes with a video or sound file, None if there is none."""
     file = Path(filename)
-    readers = {".rmf": read_rmf, ".timestamp.xml": read_timestamp_xml}
-    for ext, reader in readers.items():
-        if file.name.endswith(ext):
-            return reader(file)
-    for ext, reader in readers.items():
-        timestamp_file = file.with_name(file.name + ext)
-        if timestamp_file.is_file():
-            return reader(timestamp_file)
-    return None
+    extensions = (".rmf", ".timestamp.xml")
+    if file.name.endswith(extensions):
+        return file
+    files = (file.with_name(file.name + ext) for ext in extensions)
+    return next((f for f in files if f.is_file()), None)
 
 
 def read_rmf(filename: str | PathLike[str]) -> dict[str, Any]:
@@ -627,13 +814,129 @@ def _timestamp_columns(header: dict[str, Any], columns: list[str], rows: list[li
     return out
 
 
+def read_scene_camera(filename: str | PathLike[str], resolution: tuple[int, int] | None = None) -> dict[str, Any]:
+    """Read the calibration of the scene camera from codec1.bin, in the recording's folder.
+
+    resolution: [w h] of the scene video. The calibration is for the full resolution of
+                the camera. If the video has a lower resolution, it shows the same image
+                but scaled, so then the calibration is scaled too (with a warning).
+                Default: that of the calibration
+
+    Returns a dict. Intrinsics, as used by OpenCV:
+        resolution              [w h] (pixels)
+        cameraMatrix            3x3
+        distCoeff               [k1 k2 p1 p2 k3]
+        focalLength             [x y] (pixels), as in cameraMatrix
+        principalPoint          [x y] (pixels), as in cameraMatrix
+    Extrinsics, for going from the coordinate system of the glasses (that of the gaze
+    vectors and eye positions, in mm) to that of the camera (also as used by OpenCV):
+    x_camera = rotation @ x_glasses + position
+        rotation                3x3
+        position                [x y z] (mm)
+    As in the file, except that sensorOffsets are scaled if needed:
+        FOV                     horizontal field of view (deg)
+        sensorOffsets           [x y] of principal point from center of image (pixels)
+        radialDistortion        [k1 k2 k3]
+        tangentialDistortion    [p1 p2]
+        eulerAngles             orientation in the coordinate system of the glasses (deg)
+        serialNumber            of the glasses (str)
+
+    SMI's gaze point in the scene video ignores the distortion of the lens. Ignore
+    distCoeff to get the same point from the gaze vectors.
+    """
+    # an .ini file, where all lines start with ##
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(Path(filename).read_text("latin-1").replace("## ", ""))
+        info = parser["MiiSimulation"]
+
+        def numbers(*names: str) -> np.ndarray:
+            return np.array([float(x) for name in names for x in info["SceneCam" + name].split()])
+
+        fov = float(info["SceneCamFOV"])
+        size = np.array([int(info["SceneCamWidth"]), int(info["SceneCamHeight"])])
+        offsets = numbers("SensorOffsetX", "SensorOffsetY")
+        radial = numbers("RadialDistortion")
+        tangential = numbers("TangentialDistortion")
+        angles = numbers("OrX", "OrY", "OrZ")
+        center = numbers("Pos")
+        serial = info["DeviceSerialNumber"]
+    except (configparser.Error, KeyError, ValueError) as err:
+        raise IDFError(f"Not a file with the calibration of the scene camera, or corrupt: {err!r}") from None
+    if [len(x) for x in (radial, tangential, center)] != [3, 2, 3]:
+        raise IDFError("Corrupt file: wrong number of values for distortion or position of the scene camera")
+
+    if resolution is not None and tuple(resolution) != tuple(size):
+        scale = np.array(resolution) / size
+        text = (f"The scene video has a resolution of {resolution[0]}x{resolution[1]}, but the calibration of "
+                f"the scene camera is for {size[0]}x{size[1]}")
+        if abs(scale[0] / scale[1] - 1) > .005:
+            raise ValueError(f"{text}. This is not supported as the aspect ratio differs")
+        warnings.warn(f"{text}. The camera calibration was scaled to the resolution of the scene video",
+                      stacklevel=2)
+        size = np.array(resolution)
+        offsets = offsets * scale
+
+    # only the horizontal field of view is known, so assume that vertical focal length is the same
+    focal = np.full(2, size[0] / (2 * np.tan(np.radians(fov / 2))))
+    principal = size / 2 + offsets
+    # For the glasses, positive x is leftward and positive y is upward (as seen by the wearer). For the camera
+    # these are rightward and downward. So use 180 - z
+    (cx, cy, cz), (sx, sy, sz) = (f(np.radians(angles * [1, 1, -1] + [0, 0, 180])) for f in (np.cos, np.sin))
+    rotation = (np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+                @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+                @ np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]))
+    return {
+        "resolution": size,
+        "cameraMatrix": np.array([[focal[0], 0, principal[0]], [0, focal[1], principal[1]], [0, 0, 1]]),
+        "distCoeff": np.concatenate((radial[:2], tangential, radial[2:])),
+        "focalLength": focal,
+        "principalPoint": principal,
+        "rotation": rotation,
+        "position": -rotation @ center,     # SMI gives where the camera is
+        "FOV": fov,
+        "sensorOffsets": offsets,
+        "radialDistortion": radial,
+        "tangentialDistortion": tangential,
+        "eulerAngles": angles,
+        "serialNumber": serial,
+    }
+
+
+def export_timestamps(filename: str | PathLike[str], outfile: str | PathLike[str], overwrite: bool = False) -> None:
+    """Write the file with the time of each frame in a video (or chunk of sound) as text.
+
+    filename: the video or sound file, or the .rmf or .timestamp.xml file itself, see
+              read_timestamps
+
+    The text is as SMI stored it, see export_rmf and export_timestamp_xml.
+    """
+    file = _timestamp_file(filename)
+    if file is None:
+        raise FileNotFoundError(f"There is no .rmf or .timestamp.xml file for {filename}")
+    _export_encrypted(file, outfile, overwrite)
+
+
 def export_rmf(filename: str | PathLike[str], outfile: str | PathLike[str], overwrite: bool = False) -> None:
     """Write contents of an .rmf file as text.
 
-    Also works for .timestamp.xml files, and .idf files of the glasses. The text is as
-    SMI stored it. For .rmf and .idf: header lines starting with ##, then tab-separated
+    The text is as SMI stored it: header lines starting with ##, then tab-separated
     values.
     """
+    _export_encrypted(filename, outfile, overwrite)
+
+
+def export_timestamp_xml(filename: str | PathLike[str], outfile: str | PathLike[str],
+                         overwrite: bool = False) -> None:
+    """Write contents of a .timestamp.xml file as text.
+
+    The text is as SMI stored it. It looks like XML but is not valid, as most values are
+    not in quotes.
+    """
+    _export_encrypted(filename, outfile, overwrite)
+
+
+def _export_encrypted(filename: str | PathLike[str], outfile: str | PathLike[str], overwrite: bool) -> None:
     text, _ = _decrypt(Path(filename).read_bytes())
     with open(outfile, "wb" if overwrite else "xb") as f:
         f.write(text.encode("latin-1"))
@@ -771,8 +1074,8 @@ def _frames_from_scene(samples: dict[str, Any], scene: dict[str, Any]) -> tuple[
     return grab, clock, period, lost, fps, smi_frame, smi_delay
 
 
-def sync_to_video(recording: dict[str, Any], scene: dict[str, Any] | None = None,
-                  latency: float | None = None) -> dict[str, Any]:
+def sync_gaze_to_video(recording: dict[str, Any], scene: dict[str, Any] | None = None,
+                       latency: float | None = None) -> dict[str, Any]:
     """Express time of the gaze samples in time of the scene video as recorded.
 
     recording: output of read_idf for <name>-recording.idf
@@ -873,18 +1176,18 @@ def sync_to_video(recording: dict[str, Any], scene: dict[str, Any] | None = None
     }
 
 
-def export_synced(idf_file: str | PathLike[str], outfile: str | PathLike[str],
-                  rmf_file: str | PathLike[str] | None = None, latency: float | None = None,
-                  overwrite: bool = False) -> dict[str, Any]:
+def export_synced_gaze(idf_file: str | PathLike[str], outfile: str | PathLike[str],
+                       rmf_file: str | PathLike[str] | None = None, latency: float | None = None,
+                       overwrite: bool = False) -> dict[str, Any]:
     """Write gaze data with time in the scene video to a tab-separated text file.
 
-    See sync_to_video for the first columns and for what is returned. Pupil diameter is
+    See sync_gaze_to_video for the first columns and for what is returned. Pupil diameter is
     in mm. By default, the .rmf or .timestamp.xml file is the one that goes with the .idf
     file. If there is none, the frame numbers in the .idf file are used.
     """
     idf_file = Path(idf_file)
     recording = read_idf(idf_file)
-    sync = sync_to_video(recording, read_timestamps(rmf_file or idf_file.with_suffix(".avi")), latency)
+    sync = sync_gaze_to_video(recording, read_timestamps(rmf_file or idf_file.with_suffix(".avi")), latency)
     samples = recording["samples"]
 
     cols = [("timestamp_us", samples["timestamp"], "%d"), ("video_time_s", sync["videoTime"], "%.6f"),
@@ -908,15 +1211,15 @@ def export_synced(idf_file: str | PathLike[str], outfile: str | PathLike[str],
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="idf-exporter", description="Export files from SMI's Eye Tracking Glasses.")
+    parser = argparse.ArgumentParser(prog="idf-exporter", description="Export SMI eye tracking data files.")
     sub = parser.add_subparsers(dest="action", required=True)
-    for action, text in (("text", "write contents of .rmf, .timestamp.xml and .idf files as text"),
-                         ("sync", "write gaze data in .idf files with time in the scene video")):
+    for action, text in (("text", "write contents of .idf, .rmf and .timestamp.xml files as text"),
+                         ("sync", "write gaze data in .idf files of the glasses with time in the scene video")):
         p = sub.add_parser(action, help=text, description=text)
         p.add_argument("files", nargs="+", type=Path)
         p.add_argument("-o", "--outdir", required=True, type=Path)
         p.add_argument("--overwrite", action="store_true", help="overwrite existing files")
-    sub.choices["sync"].add_argument("--latency", type=float, help="in ms, see sync_to_video. "
+    sub.choices["sync"].add_argument("--latency", type=float, help="in ms, see sync_gaze_to_video. "
                                      "Default: that which SMI uses, on average")
     args = parser.parse_args()
 
@@ -930,11 +1233,11 @@ def main() -> None:
         try:
             if args.action == "text":
                 out = args.outdir / f"{file.name}.txt"
-                export_rmf(file, out, args.overwrite)
+                (export_idf if file.suffix == ".idf" else export_timestamps)(file, out, args.overwrite)
                 info = ""
             else:
                 out = args.outdir / f"{file.stem}.synced.tsv"
-                sync = export_synced(file, out, latency=args.latency, overwrite=args.overwrite)
+                sync = export_synced_gaze(file, out, latency=args.latency, overwrite=args.overwrite)
                 delay = "unknown" if sync["smiDelay"] is None else f"{sync['smiDelay']} frames"
                 info = (f" (latency {sync['latency']:.1f} ms, SMI's delay {delay}, "
                         f"frame period {sync['framePeriod']:.4f} ms, frames lost at {len(sync['lostBefore'])} places)")

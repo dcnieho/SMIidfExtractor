@@ -41,33 +41,62 @@ Both versions return the same data under the same names, see the help text at th
 each file. Data are returned as stored in the file. In particular, pupil diameters are not
 scaled, use `diameterFactor` and `units` for that.
 
+To write the contents of files as text (add `overwrite=True` to replace existing files):
+
+```python
+from idf_exporter import export_idf, export_timestamps
+export_idf("file.idf", "file.txt")      # any .idf file
+export_timestamps("1-1-recording.avi", "1-1-recording.avi.txt")   # glasses: times of the video's frames
+```
+
+For iView X files, `export_idf` gives the same text as SMI's IDF Converter, see [below](#text-export).
+For the glasses, you get the decrypted text exactly as SMI stored it. `export_timestamps`
+uses the `.rmf` or `.timestamp.xml` file that goes with the video. `export_rmf` and `export_timestamp_xml`
+do the same for a given file.
+
+Or from the command line, which adds `.txt` to the name of each file:
+
+```
+idf-exporter text -o outdir *.idf *.rmf *.timestamp.xml
+```
+
 ### Glasses: gaze in time of the scene video
 
 This gives the time of each gaze sample in the scene video as recorded
 (`*-recording.avi`), so there is no need to export the video from BeGaze:
 
 ```python
-from idf_exporter import read_idf, read_timestamps, sync_to_video
+from idf_exporter import read_idf, read_timestamps, sync_gaze_to_video
 recording = read_idf("1-1-recording.idf")
-sync = sync_to_video(recording, read_timestamps("1-1-recording.avi"))
+sync = sync_gaze_to_video(recording, read_timestamps("1-1-recording.avi"))
 sync["videoTime"]   # s, for each sample
 sync["frame"]       # frame shown at that time, from 0
 ```
 
 `read_timestamps` reads the file with the times of the video's frames: `1-1-recording.avi.rmf`, or
 `1-1-recording.avi.timestamp.xml` for older recordings. If there is neither, it returns `None`, and
-`sync_to_video` uses the frame numbers in the `.idf` file instead. It warns when the result may be off,
+`sync_gaze_to_video` uses the frame numbers in the `.idf` file instead. It warns when the result may be off,
 see [below](#older-recordings).
 
-Or from the command line, to write tab-separated files with synced gaze data, or the contents
-of the encrypted files as text:
+Or from the command line, to write tab-separated files with synced gaze data:
 
 ```
 idf-exporter sync -o outdir *-recording.idf
-idf-exporter text -o outdir *.rmf *.timestamp.xml *.idf
 ```
 
 See [below](#from-gaze-sample-to-video-time) for how this works and how accurate it is.
+
+### Glasses: calibration of the scene camera
+
+```python
+from idf_exporter import read_scene_camera
+camera = read_scene_camera("codec1.bin", (1280, 960))   # resolution of the scene video
+camera["cameraMatrix"], camera["distCoeff"]             # intrinsics, as used by OpenCV
+camera["rotation"], camera["position"]                  # extrinsics
+```
+
+`codec1.bin` is in the folder of the recording. If the scene video has a lower resolution than the camera,
+the calibration is scaled to that of the video, with a warning. See [below](#scene-camera).
 
 ## iView X files
 
@@ -212,6 +241,23 @@ message, or of the first sample if there is none before it.
 This is the last record. It can be missing, in which case subject and
 description are unknown.
 
+### Text export
+
+`export_idf` writes the same as SMI's IDF Converter (3.0.20) with all columns switched on, triggers as
+decimal numbers and 4 decimals (or another number, if you provide `decimals`). This was checked by comparing to the
+converter's output for all test files, and for five real recordings with 1.4 million samples in total. Of the values
+in these recordings, a handful differ by 1 in the last decimal. The other differences are intentional:
+
+- `Version` is that of `idf_exporter`.
+- There are no spaces after the number of samples, subject and description.
+- `Mapped Diameter` and `Validity` are written if any sample has a mapped diameter. SMI's converter leaves them
+  out if the first sample has none.
+- All messages are written. SMI's converter left out 2 of the 6 messages in one of the recordings.
+- Messages always have the trial number that is in the file. This made no difference for the real recordings.
+
+As in SMI's export, the column `Timing` is what is called quality here, and messages are put in order of time.
+If there is no subject, the name of the file is used.
+
 ### Not known
 
 - The meaning of the quality, latency, validity and pupil confidence values.
@@ -245,7 +291,7 @@ In short:
   video has the number and time of arrival of each frame.
 - SMI chose that frame by adding a fixed 2 or 3 frames to the last one that had arrived. This is
   an assumption about the delay of the scene camera, not a measurement. Older software adds none.
-- Frames arrive with tens of ms of jitter. `sync_to_video` removes it.
+- Frames arrive with tens of ms of jitter. `sync_gaze_to_video` removes it.
 - The video that BeGaze exports is not a frame-by-frame copy. Use `*-recording.avi`.
 
 ### Encryption
@@ -348,6 +394,34 @@ Missing data are `0` in exports of BeGaze 3.6.
 | `* EBU` | `other` | Unknown. Changes slowly, together with the eyeball center |
 | `* CIPx/y` | `other` | Unknown. Looks like a position in the eye image, not on a visible feature |
 
+### Scene camera
+
+`codec1.bin` is an unencrypted text file with the calibration of the glasses. The part about the scene camera is in the
+section `[MiiSimulation]`:
+
+| In the file | In `read_scene_camera` | Meaning |
+|---|---|---|
+| `SceneCamWidth`, `SceneCamHeight` | `resolution` | Resolution of the image that the calibration is for |
+| `SceneCamFOV` | `FOV` | Horizontal field of view, in degrees. This gives the focal length. The vertical focal length is not given, it is assumed to be the same |
+| `SceneCamSensorOffsetX/Y` | `sensorOffsets` | Principal point, in pixels from the center of the image |
+| `SceneCamRadialDistortion`, `SceneCamTangentialDistortion` | `radialDistortion`, `tangentialDistortion` | k1, k2, k3 and p1, p2 of OpenCV's model |
+| `SceneCamPos` | used for `position` | Position of the camera in the coordinate system of the glasses, in mm |
+| `SceneCamOrX/Y/Z` | `eulerAngles`, used for `rotation` | Orientation of the camera in that coordinate system, in degrees |
+| `DeviceSerialNumber` | `serialNumber` | Serial number of the glasses |
+
+In the coordinate system of the glasses, x is to the left and y is up (as seen by the wearer). `rotation` and `position`
+transform from there to the coordinate system of the camera, with x to the right and y down:
+`rotation @ point + position`.
+
+This was checked by projecting the gaze vectors into the scene video and comparing to SMI's gaze point there (`B POR`). The
+median distance is 0.5 to 0.9 pixels for the 60 Hz recordings with a 1280 × 960 video, and 3.9 to 4.8 pixels for those at 30 Hz.
+SMI ignores the distortion of the lens for this.
+
+**Other resolution.** The calibration is always for a 1280 × 960 image. The 960 × 720 video of three of the older
+recordings is not cropped but scaled, so focal length and principal point are multiplied by 0.75. The median distance is then
+2.3 to 2.4 pixels. It is 0.65 if the offset of the principal point is not scaled. That is likely what SMI's software does,
+but it is not correct for a scaled image.
+
 ### How SMI links samples to scene frames
 
 While recording, SMI's software takes the last scene frame that had arrived at the time of the
@@ -377,7 +451,7 @@ The same is reported for servers 2.7.1.226 and 2.8.0.288, but was not checked he
 server 2.6.0 was not available. As newer versions add 3 frames at 30 Hz and 24 fps, the 2 frames
 in the 30 Hz recordings are due to the older version, not to the sampling rate.
 
-This table is background information only. `sync_to_video` does not use it, as `GrabSceneIndex` already
+This table is background information only. `sync_gaze_to_video` does not use it, as `GrabSceneIndex` already
 includes the added frames.
 
 **In ms:** the last frame arrived half a frame period before the sample on average, so the linked
@@ -394,7 +468,7 @@ three 30 Hz recordings and all three from server 2.0.1, where it is one higher t
   not the video that BeGaze exports, for that see [below](#how-begaze-exports-the-scene-video).
 - The times in `*-recording.avi` (which is a Matroska file) are not when the frames were taken: SMI's
   software simply has frame *i* shown at *i*/24 s. In reality, the camera takes a frame every
-  41.683 ms, so the video plays 0.04% too fast. `sync_to_video` takes this into account.
+  41.683 ms, so the video plays 0.04% too fast. `sync_gaze_to_video` takes this into account.
 - **The timestamps in the `.rmf` are precise but not accurate.** They are when a frame arrived, not
   when it was taken. Intervals between them are mostly 32 or 48 ms, and range from 0.1 to 110 ms.
   Compared to a regular clock, frames are typically -15 to +25 ms off. In contrast, timestamps of gaze
@@ -405,7 +479,7 @@ three 30 Hz recordings and all three from server 2.0.1, where it is one higher t
 
 ### From gaze sample to video time
 
-`sync_to_video` does the following:
+`sync_gaze_to_video` does the following:
 
 1. Fit `time = start + period × (frame + frames lost before it)` to the timestamps of the frames. The
    period and the lost frames are estimated for each recording. This removes the jitter.
@@ -428,7 +502,7 @@ samples for nearly all frames at 60 Hz, instead of 1 to 6.
 **Jitter.** When looking at something while moving the head, gaze should move along with the image.
 The lower the mismatch, the better the timing:
 
-| Recording (60 Hz) | Arrival times | Straight line | `sync_to_video` | Best latency |
+| Recording (60 Hz) | Arrival times | Straight line | `sync_gaze_to_video` | Best latency |
 |---|---|---|---|---|
 | 1 | 0.352 | 0.331 | 0.331 | 99 ms |
 | 2 | 0.558 | 0.551 | 0.551 | 101 ms |
@@ -456,10 +530,10 @@ flash of light. Then pass it as `latency`, in ms.
 
 #### Older recordings
 
-`sync_to_video` gives a warning in each of these cases.
+`sync_gaze_to_video` gives a warning in each of these cases.
 
 **No correction for the delay of the scene camera.** SMI's older software linked each sample to the last
-frame that had arrived, which is too early. `sync_to_video` therefore adds 2 frames, as later software
+frame that had arrived, which is too early. `sync_gaze_to_video` therefore adds 2 frames, as later software
 does for similar cameras. In total, the latency is then 63 ms for 24 fps video and 50 ms for 30 fps. This
 may still be off:
 
@@ -475,9 +549,6 @@ that do have a file, both methods agree to within 0.01 frame, except that **the 
 frame off** as `Frame` does not always start at the same number (see
 [above](#how-smi-links-samples-to-scene-frames)). This was so in 2 of the 11 recordings. The length of the video
 is not known, so for samples after its end, `sync["frame"]` can be a frame that is not in the video.
-
-**Other resolution.** The camera calibration in `codec1.bin` is for a 1280 × 960 image. The 960 × 720 video is
-not cropped but scaled, so multiply focal length and principal point by 0.75.
 
 #### Beware when reading the video
 
@@ -542,7 +613,8 @@ python tests/test_read_etg.py
 
 The first two compare the output for iView X files to that of SMI's own reader. To test with another
 file, put it in `tests/data` with a reference made with
-[tests/smi_reference.cs](tests/smi_reference.cs). The last uses synthetic files.
+[tests/smi_reference.cs](tests/smi_reference.cs), and for Python also a text file made with SMI's IDF Converter
+(see [tests/test_read_idf.py](tests/test_read_idf.py)). The last uses synthetic files.
 
 ## Thanks
 
