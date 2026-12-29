@@ -9,7 +9,7 @@ There are two entirely different kinds of `.idf` file:
 
 | Made by | Contents | MATLAB: [readIDF.m](readIDF.m) | Python: `idf_exporter` |
 |---|---|---|---|
-| iView X, versions 7, 8 and 9 | binary, [described here](#iview-x-files) | yes | yes |
+| iView X, versions 7, 8 and 9, also from [head-mounted systems (HED)](#head-mounted-systems-hed) | binary, [described here](#iview-x-files) | yes | yes |
 | Eye Tracking Glasses (ETG) | encrypted text, [described here](#eye-tracking-glasses-files) | no, gives an error | yes, also the `.rmf` or `.timestamp.xml` files that go with the videos |
 
 ## Usage
@@ -245,7 +245,7 @@ description are unknown.
 
 `export_idf` writes the same as SMI's IDF Converter (3.0.20) with all columns switched on, triggers as
 decimal numbers and 4 decimals (or another number, if you provide `decimals`). This was checked by comparing to the
-converter's output for all test files, and for five real recordings with 1.4 million samples in total. Of the values
+converter's output for all test files, and for six real recordings with 1.4 million samples in total. Of the values
 in these recordings, a handful differ by 1 in the last decimal. The other differences are intentional:
 
 - `Version` is that of `idf_exporter`.
@@ -258,13 +258,36 @@ in these recordings, a handful differ by 1 in the last decimal. The other differ
 As in SMI's export, the column `Timing` is what is called quality here, and messages are put in order of time.
 If there is no subject, the name of the file is used.
 
+### Head-mounted systems (HED)
+
+These recordings are normal iView X files, and can be read and exported as such. The following is based on one
+recording (iView X 2.4.42, version 9, right eye at 200 Hz), that comes with a scene video (`.avi`).
+
+- The first `Aux` string is the number of the scene video frame that goes with the sample, counted from 0. In the text
+  export, this is the column `Frame`.
+- Gaze is in pixels of an image with the size in `scrPix` (752 × 480), but the video is only 376 × 240. `read_idf`,
+  `readIDF.m` and `export_idf` give gaze as stored in the file, so not in pixels of the video. To plot gaze on the video,
+  scale it yourself. Here, that means dividing it by 2.
+- Link gaze to the video by frame number, not by time. The frame rate in the video file is 0.5% too high (25.15 instead of
+  25.02 Hz), so that time is 0.9 s off after 3 minutes.
+
+For example, to get gaze in pixels of the video, and the frame to plot it on:
+
+```python
+samples = recording["samples"]
+frame = samples["aux"][:, 0].astype(int)
+gaze = samples["R"]["gaze"] * [376, 240] / recording["scrPix"]      # size of the video
+```
+
+`sync_gaze_to_video` is not for these recordings, only for those of the Eye Tracking Glasses.
+
 ### Not known
 
 - The meaning of the quality, latency, validity and pupil confidence values.
 - How the calibration coefficients are used.
 - Which of the values above occur in practice. Most of this was worked out with
-  synthetic files. The readers were also checked on four real recordings (version
-  8 at 1250 Hz, version 9 at 120, 250 and 500 Hz): all values are the same as in
+  synthetic files. The readers were also checked on five real recordings (version
+  8 at 1250 Hz, version 9 at 120, 200, 250 and 500 Hz): all values are the same as in
   the exports of SMI's IDF Converter.
 - Versions 4 to 6. SMI's reader accepts their headers (like version 7, but with
   subject and description strings directly after the version number; version 4
